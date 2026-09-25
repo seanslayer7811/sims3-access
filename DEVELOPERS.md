@@ -157,13 +157,26 @@ and a copy of The Sims 3.
 3. **Package.** The DBPF writing is handed to s3pi, the library S3PE itself is
    built on, rather than hand-rolled - a hand-rolled writer produced bytes that
    round-tripped correctly, matched every documented field, and still would not
-   load. Download S3PE, put its folder at `tools/s3pe/`, then:
+   load.
+
+   S3PE is a separate download (GPL, not redistributed here). Get
+   `s3pe_17-0520-1821.exe` from
+   <https://sourceforge.net/projects/sims3tools/files/s3pe/>, which is the build
+   this was developed against, and unpack it into `tools/s3pe/` - the installer
+   is an NSIS archive, so 7-Zip can extract it without running it. Only three
+   files are actually used: `s3pi.Interfaces.dll`, `s3pi.Package.dll` and
+   `s3pi.ScriptResource.dll`. If you already have S3PE elsewhere, pass
+   `-S3peDir <path>` instead.
 
    ```
    powershell -ExecutionPolicy Bypass -File tools/build_with_s3pe.ps1 \
        -Dll build/Sims3Access.dll -Out install/Sims3Access.package \
        -TypeName Sims3Access.Bootstrap -ScriptName Sims3Access
    ```
+
+   The build is reproducible to within 19 bytes: a fresh compile and repackage
+   of the 1.0 source differs from the released package only in the PE timestamp
+   and the module GUID, both of which csc stamps afresh every time.
 
 4. **Install and run:** `Setup.cmd`, then the desktop shortcut. **The game holds
    the package open**, so it can only be replaced while the game is closed.

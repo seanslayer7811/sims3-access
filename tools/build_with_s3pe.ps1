@@ -11,31 +11,48 @@ param(
     [Parameter(Mandatory=$true)][string]$Dll,
     [Parameter(Mandatory=$true)][string]$Out,
     [Parameter(Mandatory=$true)][string]$TypeName,   # namespace.class, for the XML instance
-    [Parameter(Mandatory=$true)][string]$ScriptName  # any unique name, per the tutorial
+    [Parameter(Mandatory=$true)][string]$ScriptName, # any unique name, per the tutorial
+    [string]$S3peDir                                 # where S3PE is, if not tools\s3pe
 )
 $ErrorActionPreference = 'Stop'
-$tools = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'tools\s3pe'
-if (-not (Test-Path $tools)) { $tools = "C:\Users\LCant\AppData\Local\Temp\claude\C--Users-LCant-OneDrive-Documents\8a641b86-6d2c-4b04-992a-805cdcfa859e\scratchpad\tools\s3pe" }
+# S3PE lives beside this script, in tools\s3pe. It is not committed: it is
+# somebody else's tool, under the GPL, and it is a download rather than a
+# dependency of ours. -S3peDir points somewhere else if you already have it.
+$tools = if ($S3peDir) { $S3peDir } else { Join-Path $PSScriptRoot 's3pe' }
+if (-not (Test-Path (Join-Path $tools 's3pi.Package.dll'))) {
+    throw ("No S3PE at $tools. Download s3pe from " +
+           "https://sourceforge.net/projects/sims3tools/files/s3pe/ and unpack it there, " +
+           "or pass -S3peDir <path>.")
+}
 foreach ($n in @('s3pi.Interfaces.dll','s3pi.Package.dll','s3pi.ScriptResource.dll')) {
     [void][System.Reflection.Assembly]::LoadFrom((Join-Path $tools $n))
 }
 
 # FNV64 exactly as S3PE's own button computes it: FNV-1, lowercased.
-function Get-Fnv64([string]$text) {
-    $h = [uint64]14695981039346656037
-    foreach ($c in $text.ToLowerInvariant().ToCharArray()) {
-        $h = [uint64](($h * [uint64]1099511628211) -band [uint64]::MaxValue)
-        $h = $h -bxor [uint64][int][char]$c
+#
+# In C# rather than PowerShell, because PowerShell promotes a UInt64 multiply to
+# double and then refuses to convert the overflowed result back - the hash has
+# to wrap, and only unchecked 64-bit arithmetic wraps.
+Add-Type -TypeDefinition @'
+public static class Fnv {
+    public static ulong Hash64(string text) {
+        ulong h = 14695981039346656037UL;
+        foreach (char c in text.ToLowerInvariant())
+            unchecked { h = (h * 1099511628211UL) ^ (ulong)c; }
+        return h;
     }
-    return $h
 }
+'@
+function Get-Fnv64([string]$text) { return [Fnv]::Hash64($text) }
 
 $asmInstance = Get-Fnv64 $ScriptName
 $xmlInstance = Get-Fnv64 $TypeName
 
 # Sanity check the hash against a value we have verified against a real mod.
-$check = Get-Fnv64 'nraas.errortrap'
-if ($check -ne [uint64]0xBE1049C3FD50BDA3) { throw "FNV64 is wrong: got 0x$($check.ToString('X16'))" }
+# Compared as hex text: PowerShell reads a literal like 0xBE10... as a SIGNED
+# Int64, so the constant itself would come out negative and never match.
+$check = (Get-Fnv64 'nraas.errortrap').ToString('X16')
+if ($check -ne 'BE1049C3FD50BDA3') { throw "FNV64 is wrong: got 0x$check" }
 
 if (Test-Path $Out) { Remove-Item $Out -Force }
 $pkg = [s3pi.Package.Package]::NewPackage(0)
