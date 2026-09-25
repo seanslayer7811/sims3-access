@@ -1,0 +1,13 @@
+* text=auto
+
+# Binaries: never touch these.
+*.package binary
+*.dll binary
+
+# Windows tooling, kept as CRLF in the working tree.
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.cfg text eol=crlf
+
+# Run by sh, so LF even on Windows.
+*.sh text eol=lf

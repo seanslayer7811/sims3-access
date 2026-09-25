@@ -1,0 +1,16 @@
+# The Sims 3's own assemblies, extracted from a local copy of the game by
+# tools/extract_assemblies.py. EA's code: never commit these.
+tools/asm/
+
+# S3PE, downloaded separately for the packaging step.
+tools/s3pe/
+
+# Build output. The shipped package lives in install/ and is committed there.
+build/
+
+# Release zips built by tools/make_release.ps1.
+dist/
+
+# Runtime leftovers, in case anyone runs the mod from inside the checkout.
+companion.log
+ScriptError_*.xml
