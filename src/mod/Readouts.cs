@@ -19,10 +19,120 @@ namespace Sims3Access
 {
     public static class Readouts
     {
+        // The lines of the readout just made, for the accessibility menu's
+        // panels, which list them one per item instead of one long sentence.
+        private static List<string> sLastParts = new List<string>();
+        private static int sRelationshipCap = 12;
+
         private static string Join(string heading, List<string> parts, string empty)
         {
+            sLastParts = parts.Count == 0 ? new List<string>(new string[] { empty }) : new List<string>(parts);
             if (parts.Count == 0) return heading + ". " + empty + ".";
             return heading + ". " + string.Join(". ", parts.ToArray()) + ".";
+        }
+
+        /// <summary>A panel's lines: the same facts as the readout key, one per line, nothing capped.</summary>
+        public static List<string> Lines(string which, Sim sim)
+        {
+            sLastParts = new List<string>();
+            switch (which)
+            {
+                case "needs": Needs(sim); break;
+                case "mood": Mood(sim); break;
+                case "skills": Skills(sim); break;
+                case "traits": Traits(sim); break;
+                case "wishes": WishLines(sim); break;
+                case "info": Info(sim); break;
+                case "career": return Career(sim);
+                case "relationships":
+                    sRelationshipCap = int.MaxValue;
+                    try { Relationships(sim); } finally { sRelationshipCap = 12; }
+                    break;
+            }
+            return sLastParts;
+        }
+
+        /// <summary>Job and school in full: title, level, performance, hours, days.</summary>
+        public static List<string> Career(Sim sim)
+        {
+            List<string> lines = new List<string>();
+            try
+            {
+                CareerManager cm = sim.CareerManager;
+                if (cm != null)
+                {
+                    AddJob(lines, cm.Occupation, "Job");
+                    AddJob(lines, cm.School, "School");
+                }
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("career panel failed: " + ex.Message);
+            }
+            if (lines.Count == 0) lines.Add("No job and no school");
+            return lines;
+        }
+
+        private static void AddJob(List<string> lines, Occupation job, string what)
+        {
+            if (job == null) return;
+            string title = null, career = null;
+            try { title = Words.Clean(job.CurLevelJobTitle); } catch { }
+            try { career = Words.Clean(job.CareerName); } catch { }
+            string head = what + ": " + (string.IsNullOrEmpty(title) ? career : title);
+            if (!string.IsNullOrEmpty(career) && career != title) head += ", " + career;
+            lines.Add(head);
+            try
+            {
+                int level = job.CareerLevel, top = job.HighestLevel;
+                if (level > 0) lines.Add(what + " level " + level + (top > 0 ? " of " + top : ""));
+            }
+            catch
+            {
+            }
+            try { lines.Add(what + " performance " + (int)Math.Round(job.Performance) + " percent"); } catch { }
+            try
+            {
+                float pay = job.PayPerHourOrStipend;
+                if (pay > 0f) lines.Add("Pays " + Words.Money((int)Math.Round(pay)) + " an hour");
+            }
+            catch
+            {
+            }
+            try
+            {
+                string start = Words.Clean(job.StartTimeText), days = Words.Clean(job.DaysToWork);
+                if (!string.IsNullOrEmpty(start)) lines.Add("Starts at " + start + (string.IsNullOrEmpty(days) ? "" : ", " + days));
+            }
+            catch
+            {
+            }
+            string soon = StartsIn(job, what);
+            if (soon != null) lines.Add(soon);
+        }
+
+        /// <summary>The wishes panel: lifetime wish, then each promised and offered wish on its own line.</summary>
+        private static void WishLines(Sim sim)
+        {
+            Wishes(sim);
+            List<string> lines = new List<string>();
+            foreach (string part in sLastParts)
+            {
+                // "Promised: a, b" becomes "Promised: a" and "Promised: b".
+                int colon = part.IndexOf(": ");
+                if (colon > 0 && (part.StartsWith("Promised") || part.StartsWith("Offered")))
+                {
+                    string kind = part.Substring(0, colon);
+                    foreach (string w in part.Substring(colon + 2).Split(new string[] { ", " }, StringSplitOptions.None))
+                    {
+                        if (w.EndsWith(" points") && lines.Count > 0 && lines[lines.Count - 1].StartsWith(kind))
+                            lines[lines.Count - 1] += ", " + w;
+                        else lines.Add(kind + ": " + w);
+                    }
+                }
+                else lines.Add(part);
+            }
+            sLastParts = lines;
         }
 
         /// <summary>Mood first, then every moodlet and which way it pushes.</summary>
@@ -41,6 +151,23 @@ namespace Sims3Access
             List<string> parts = new List<string>();
             string when = Status.Clock();
             if (!string.IsNullOrEmpty(when)) parts.Add(when);
+            // Sims 4 Access Plus's Alt+T: speed, when work or school starts, money, bills.
+            string speed = Alerts.SpeedWords();
+            if (speed != null) parts.Add("Game " + speed);
+            try
+            {
+                CareerManager cm = sim.CareerManager;
+                if (cm != null)
+                {
+                    string w = StartsIn(cm.Occupation, "Work");
+                    if (w != null) parts.Add(w);
+                    string s = StartsIn(cm.School, "School");
+                    if (s != null) parts.Add(s);
+                }
+            }
+            catch
+            {
+            }
             try
             {
                 Household h = sim.Household;
@@ -49,24 +176,54 @@ namespace Sims3Access
             catch
             {
             }
+            string bills = Alerts.BillWords(sim);
+            if (bills != null) parts.Add(bills);
             return Join("Now", parts, "Nothing to report");
         }
 
-        public static string Needs(Sim sim)
+        private static string StartsIn(Occupation job, string what)
         {
-            List<string> parts = new List<string>();
-            AddNeed(parts, sim, CommodityKind.Hunger, "Hunger");
-            AddNeed(parts, sim, CommodityKind.Energy, "Energy");
-            AddNeed(parts, sim, CommodityKind.Bladder, "Bladder");
-            AddNeed(parts, sim, CommodityKind.Hygiene, "Hygiene");
-            AddNeed(parts, sim, CommodityKind.Social, "Social");
-            AddNeed(parts, sim, CommodityKind.Fun, "Fun");
-            return Join("Needs", parts, "Could not read needs");
+            if (job == null) return null;
+            try
+            {
+                if (!job.IsWorkDay) return what + ": day off today";
+                float h = job.HoursUntilWork;
+                if (h <= 0f) return null;
+                int hours = (int)h, minutes = (int)Math.Round((h - hours) * 60f);
+                if (minutes == 60) { hours++; minutes = 0; }
+                string when = hours == 0 ? minutes + " minutes"
+                            : hours + (hours == 1 ? " hour" : " hours") + (minutes > 0 ? " " + minutes + " minutes" : "");
+                return what + " starts in " + when;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
-        private static void AddNeed(List<string> parts, Sim sim, CommodityKind kind, string label)
+        /// <summary>Every need with its percentage, lowest first (Sims 4 Access Plus's Alt+N).</summary>
+        public static string Needs(Sim sim)
         {
-            try { parts.Add(Words.Need(label, sim.Motives.GetValue(kind))); }
+            List<KeyValuePair<float, string>> found = new List<KeyValuePair<float, string>>();
+            AddNeed(found, sim, CommodityKind.Hunger, "Hunger");
+            AddNeed(found, sim, CommodityKind.Energy, "Energy");
+            AddNeed(found, sim, CommodityKind.Bladder, "Bladder");
+            AddNeed(found, sim, CommodityKind.Hygiene, "Hygiene");
+            AddNeed(found, sim, CommodityKind.Social, "Social");
+            AddNeed(found, sim, CommodityKind.Fun, "Fun");
+            found.Sort(delegate(KeyValuePair<float, string> a, KeyValuePair<float, string> b) { return a.Key.CompareTo(b.Key); });
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<float, string> p in found) parts.Add(p.Value);
+            return Join("Needs, lowest first", parts, "Could not read needs");
+        }
+
+        private static void AddNeed(List<KeyValuePair<float, string>> parts, Sim sim, CommodityKind kind, string label)
+        {
+            try
+            {
+                float v = sim.Motives.GetValue(kind);
+                parts.Add(new KeyValuePair<float, string>(v, Words.Need(label, v)));
+            }
             catch (Exception ex) { Bootstrap.Log("could not read " + label + ": " + ex.Message); }
         }
 
@@ -256,7 +413,7 @@ namespace Sims3Access
                     string other = OtherName(rel, sim);
                     if (string.IsNullOrEmpty(other)) continue;
                     total++;
-                    if (parts.Count >= 12) continue;
+                    if (parts.Count >= sRelationshipCap) continue;
                     string kind = null;
                     float liking = 0f;
                     try { kind = rel.LTR.CurrentLTR.ToString(); } catch { }

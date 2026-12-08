@@ -47,6 +47,7 @@ namespace Sims3Access
     public static class Screens
     {
         private static List<IScreen> sProviders;
+        private static string sLastEmpty;
 
         public static void Register(IScreen screen)
         {
@@ -77,8 +78,14 @@ namespace Sims3Access
                     List<Item> built = screen.Build();
                     if (built == null || built.Count == 0)
                     {
-                        Bootstrap.Log("screen " + screen.Name +
-                                      " claimed but built nothing; trying next");
+                        // Once per change, not per re-read: the pie menu claims
+                        // every screen, so this line used to fill the log.
+                        if (sLastEmpty != screen.Name)
+                        {
+                            sLastEmpty = screen.Name;
+                            Bootstrap.Log("screen " + screen.Name +
+                                          " claimed but built nothing; trying next");
+                        }
                         continue;
                     }
                     items = built;

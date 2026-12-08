@@ -36,6 +36,76 @@ namespace Sims3Access
 
         public string Name { get { return "Scanner"; } }
 
+        // ------------------------------------------------------ scanner range
+        // Sims 4 Access's Ctrl+Alt+comma / period: 6, 12, 24 and 40 metres, the
+        // whole lot, this floor, this room. Metre ranges keep every Sim; lot,
+        // floor and room limit Sims and objects alike.
+        private static readonly string[] kRangeNames = { "6 metres", "12 metres", "24 metres", "40 metres", "the whole lot", "this floor", "this room" };
+        private static readonly float[] kRangeMetres = { 6f, 12f, 24f, 40f };
+        private const int kRangeLot = 4, kRangeFloor = 5, kRangeRoom = 6;
+        private static int sRange = kRangeLot;      // the usual: everything on the lot
+
+        public static string StepRange(int delta)
+        {
+            sRange = Math.Max(0, Math.Min(kRangeNames.Length - 1, sRange + delta));
+            return "Scanner range " + kRangeNames[sRange] + ".";
+        }
+
+        /// <summary>", broken", ", dirty" or "" - Sims 4 Access says dirty objects; in Sims 3 broken matters as much.</summary>
+        public static string StateWords(GameObject o)
+        {
+            if (!Alerts.ObjectStates || o == null) return "";
+            string s = "";
+            try
+            {
+                if (o.Repairable != null && o.Repairable.Broken) s += ", broken";
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (o.Cleanable != null)
+                {
+                    Sims3.Gameplay.ObjectComponents.CleanableComponent.DirtyState d = o.Cleanable.VisualDirtyState;
+                    if (d == Sims3.Gameplay.ObjectComponents.CleanableComponent.DirtyState.VeryDirty) s += ", very dirty";
+                    else if (d == Sims3.Gameplay.ObjectComponents.CleanableComponent.DirtyState.Dirty) s += ", dirty";
+                }
+            }
+            catch
+            {
+            }
+            return s;
+        }
+
+        private static int LevelOf(GameObject o)
+        {
+            try
+            {
+                LotLocation l = LotLocation.Invalid;
+                World.GetLotLocation(o.Position, ref l);
+                return l.mLevel;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static int RoomOf(GameObject o)
+        {
+            try { return o.RoomId; } catch { return 0; }
+        }
+
+        /// <summary>Whether something this far away is inside the scanner range.</summary>
+        private static bool InRange(GameObject o, Sim me, float away, bool isSim)
+        {
+            if (sRange < kRangeLot) return isSim || away <= kRangeMetres[sRange];
+            if (sRange == kRangeFloor) return LevelOf(o) == LevelOf(me);
+            if (sRange == kRangeRoom) return RoomOf(o) == RoomOf(me) && LevelOf(o) == LevelOf(me);
+            return true;
+        }
+
         /// <summary>In the game with a Sim to control, whether or not one is selected.</summary>
         public bool Applies()
         {
@@ -57,9 +127,31 @@ namespace Sims3Access
             AddSims(items, sim, here);
             AddObjects(items, sim, here);
             AddInventory(items, sim);
-            AddPlaces(items, sim);
-            AddHomes(items, sim);
+            AddPlacesAndHomes(items, sim);
             return items;
+        }
+
+        // Places and Homes walk every lot and rabbit hole in town, which
+        // hardly ever changes: kept for a minute (or until the Sim's home
+        // changes) so the scanner's own refresh stays quick.
+        private static List<Item> sTownCache;
+        private static DateTime sTownCacheAt = DateTime.MinValue;
+        private static Lot sTownCacheHome;
+
+        private static void AddPlacesAndHomes(List<Item> items, Sim sim)
+        {
+            Lot home = null;
+            try { home = sim.LotHome; } catch { }
+            if (sTownCache == null || !ReferenceEquals(home, sTownCacheHome) || (DateTime.Now - sTownCacheAt).TotalSeconds > 60)
+            {
+                List<Item> fresh = new List<Item>();
+                AddPlaces(fresh, sim);
+                AddHomes(fresh, sim);
+                sTownCache = fresh;
+                sTownCacheAt = DateTime.Now;
+                sTownCacheHome = home;
+            }
+            items.AddRange(sTownCache);
         }
 
         private static void AddYourself(List<Item> items, Sim sim)
@@ -92,6 +184,7 @@ namespace Sims3Access
                     bool sameLot = false;
                     try { sameLot = myLot != null && other.LotCurrent == myLot; } catch { }
                     if (!sameLot && away > kSimRadius) continue;
+                    if (!InRange(other, me, away, true)) continue;
 
                     string name = null;
                     try { name = Words.Clean(other.Name); } catch { }
@@ -144,14 +237,20 @@ namespace Sims3Access
                     // Nameless things are scenery; the game names its own props
                     // (the Plumb Bob over the active Sim) with a star prefix.
                     if (string.IsNullOrEmpty(name) || name.StartsWith("*")) continue;
+                    // The game's invisible helpers - "SocialJigTwoPerson" marks
+                    // where two Sims stand to talk - are not things to use.
+                    if (name.IndexOf("Jig", StringComparison.Ordinal) >= 0 && name.IndexOf(' ') < 0) continue;
+                    try { if (obj.GetType().Name.IndexOf("Jig", StringComparison.Ordinal) >= 0) continue; } catch { }
 
                     float away = 0f;
                     try { away = (obj.Position - here).Length(); } catch { }
+                    if (!InRange(obj, me, away, false)) continue;
 
                     Item item = new Item();
                     item.Kind = "ScanTarget";
                     item.Obj = obj;
                     item.Group = Objects;
+                    item.Subgroup = TypeOf(obj);
                     item.Distance = away;
                     item.Text = name;
                     list.Add(item);
@@ -167,7 +266,7 @@ namespace Sims3Access
                 int n;
                 seen[item.Text] = n = (seen.ContainsKey(item.Text) ? seen[item.Text] + 1 : 1);
                 if (n > 1) item.Text = item.Text + " " + n;
-                item.Text = item.Text + ", " + Words.Steps(item.Distance);
+                item.Text = item.Text + StateWords(item.Obj as GameObject) + ", " + Words.Steps(item.Distance);
             }
 
             if (list.Count == 0) list.Add(Info("No objects here", Objects));
@@ -178,6 +277,14 @@ namespace Sims3Access
         /// What the Sim is carrying. Repeated items are one entry with a count -
         /// that is how the game's inventory stacks them too.
         /// </summary>
+        /// <summary>The Sim's inventory as items (Enter opens each one's actions), for the panels.</summary>
+        public static List<Item> InventoryItems(Sim me)
+        {
+            List<Item> items = new List<Item>();
+            AddInventory(items, me);
+            return items;
+        }
+
         private static void AddInventory(List<Item> items, Sim me)
         {
             List<Item> list = new List<Item>();
@@ -377,6 +484,33 @@ namespace Sims3Access
             item.Text = text;
             item.Group = group;
             return item;
+        }
+
+        /// <summary>
+        /// An object's type for browsing Objects by type (as Sims 4 Access
+        /// does): the game files every object class under a namespace that
+        /// names its kind - Sims3.Gameplay.Objects.Plumbing.Toilet,
+        /// .Seating.Sofa, .Electronics.Computer - so that word is the type.
+        /// </summary>
+        public static string TypeOf(GameObject obj)
+        {
+            string ns = null;
+            try { ns = obj.GetType().Namespace; } catch { }
+            if (string.IsNullOrEmpty(ns)) return "Other";
+            int at = ns.IndexOf(".Objects.");
+            if (at < 0) return "Other";
+            string rest = ns.Substring(at + 9);
+            int dot = rest.IndexOf('.');
+            if (dot >= 0) rest = rest.Substring(0, dot);
+            switch (rest)
+            {
+                case "Misc": case "Miscellaneous": return "Miscellaneous";
+                case "HobbiesSkills": return "Hobbies and skills";
+                case "FoodObjects": return "Food";
+                case "RabbitHoles": return "Buildings";
+                case "CookingObjects": return "Cooking";
+            }
+            return Words.Spaced(rest);
         }
     }
 }

@@ -47,7 +47,9 @@ namespace Sims3Access
                 WindowBase menu = MenuReader.FindWindow("PieMenu");
                 if (menu == null) return items;
                 Harvest(menu, 0, items);
-                Bootstrap.Log("pie menu: " + items.Count + " actions");
+                // Only real menus: the pie window is always there, so an empty
+                // one was logged several times a second.
+                if (items.Count > 0) Bootstrap.Log("pie menu: " + items.Count + " actions");
             }
             catch (Exception ex)
             {

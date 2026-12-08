@@ -41,6 +41,16 @@ namespace Sims3Access
         public ulong Sub;                // 0 = at the subcategory list
         public string SubName;
         public BuildBuyProduct Product;  // non-null = choosing a room
+        public string Query;             // non-null = catalogue search results
+
+        // The Sims 4 Access shape: a top level of Search, By room and By
+        // function. View 0 = that top level, 1 = by function (Category/Sub
+        // above), 2 = by room (Room/RoomSub below).
+        public int View;
+        public uint Room;                // a room type flag, 0 = at the room list
+        public string RoomName;
+        public ulong RoomSub;            // a room subcategory flag, 0 = at its list
+        public string RoomSubName;
     }
 
     public static class Buy
@@ -131,22 +141,151 @@ namespace Sims3Access
         public static List<Item> Items(BuyState state)
         {
             if (state.Product != null) return Rooms(state);
+            if (state.Query != null) return Search(state);
+            if (state.View == 0) return TopLevel();
+            if (state.View == 2)
+            {
+                if (state.Room == 0) return RoomTypes();
+                if (state.RoomSub == 0) return RoomSubcategories(state);
+                return RoomProducts(state);
+            }
             if (state.Category == 0) return Categories();
             if (state.Sub == 0) return Subcategories(state);
             return Products(state);
         }
 
-        private static List<Item> Categories()
+        // -------------------------------------------------------- top level
+
+        private static List<Item> TopLevel()
         {
             List<Item> items = new List<Item>();
             if (sLastBought != null && !sLastBought.HasBeenDestroyed)
             {
                 Item undo = new Item();
                 undo.Kind = "BuyUndo";
-                undo.Group = "Buy";
+                undo.Group = "Catalogue";
                 undo.Text = "Undo last purchase, " + sLastName + ", refund " + Words.Money(sLastPrice);
                 items.Add(undo);
             }
+            Item search = new Item();
+            search.Kind = "BuySearch";
+            search.Group = "Catalogue";
+            search.Text = "Search the catalogue. Shift+L also searches from anywhere";
+            items.Add(search);
+
+            Item byRoom = new Item();
+            byRoom.Kind = "BuyView";
+            byRoom.Group = "Catalogue";
+            byRoom.BuyFlag = 2;
+            byRoom.Text = "By room, " + RoomTypes().Count + " rooms";
+            items.Add(byRoom);
+
+            Item byFunction = new Item();
+            byFunction.Kind = "BuyView";
+            byFunction.Group = "Catalogue";
+            byFunction.BuyFlag = 1;
+            byFunction.Text = "By function, " + Categories().FindAll(delegate(Item i) { return i.Kind == "BuyCategory"; }).Count + " kinds";
+            items.Add(byFunction);
+            return items;
+        }
+
+        // ---------------------------------------------------------- by room
+
+        // Room types that are not rooms a player furnishes.
+        private static bool SkipRoomType(string name)
+        {
+            return name == "kRoomTypeDefault" || name == "kRoomTypeAll" ||
+                   name == "kRoomTypeCommunityLot" || name == "kRoomTypeResidentialLot";
+        }
+
+        private static string RoomWords(string enumName)
+        {
+            string s = enumName.Replace("kRoomType", "");
+            switch (s)
+            {
+                case "BedRoom": return "Bedroom";
+                case "KidsRoom": return "Kids' room";
+                case "LivingRoom": return "Living room";
+                case "DiningRoom": return "Dining room";
+            }
+            if (s.StartsWith("Resort")) return "Resort, " + Words.Spaced(s.Substring(6)).ToLower();
+            return Words.Spaced(s);
+        }
+
+        private static List<Item> RoomTypes()
+        {
+            List<Item> items = new List<Item>();
+            List<BuildBuyProduct> catalog = Catalog();
+            foreach (BuildBuyProduct.eRoomType room in Enum.GetValues(typeof(BuildBuyProduct.eRoomType)))
+            {
+                uint flag = (uint)room;
+                if (flag == 0 || (flag & (flag - 1)) != 0) continue;
+                string name = room.ToString();
+                if (SkipRoomType(name)) continue;
+                int n = 0;
+                foreach (BuildBuyProduct p in catalog) if ((p.RoomTypeFlags & flag) != 0) n++;
+                if (n == 0) continue;
+                Item item = new Item();
+                item.Kind = "BuyRoomType";
+                item.Group = "By room";
+                item.BuyFlag = flag;
+                item.Text = RoomWords(name) + ", " + n + " items";
+                items.Add(item);
+            }
+            return items;
+        }
+
+        private static List<Item> RoomSubcategories(BuyState state)
+        {
+            List<Item> items = new List<Item>();
+            List<BuildBuyProduct> catalog = Catalog();
+            foreach (BuildBuyProduct.eBuyRoomSubCategory sub in Enum.GetValues(typeof(BuildBuyProduct.eBuyRoomSubCategory)))
+            {
+                ulong flag = (ulong)sub;
+                if (flag == 0 || (flag & (flag - 1)) != 0) continue;
+                string name = sub.ToString();
+                if (name == "kBuyRoomSubCategoryDefault" || name == "kBuyRoomSubCategoryRoofDecorations") continue;
+                int n = 0;
+                foreach (BuildBuyProduct p in catalog)
+                {
+                    if ((p.RoomTypeFlags & state.Room) != 0 && (p.BuyRoomSubCategoryFlags & flag) != 0) n++;
+                }
+                if (n == 0) continue;
+                Item item = new Item();
+                item.Kind = "BuyRoomSub";
+                item.Group = state.RoomName;
+                item.BuySubFlag = flag;
+                item.Text = CategoryWords(name, "kBuyRoomSubCategory") + ", " + n + " items";
+                items.Add(item);
+            }
+            return items;
+        }
+
+        private static List<Item> RoomProducts(BuyState state)
+        {
+            List<Item> items = new List<Item>();
+            foreach (BuildBuyProduct p in Catalog())
+            {
+                if ((p.RoomTypeFlags & state.Room) == 0 || (p.BuyRoomSubCategoryFlags & state.RoomSub) == 0) continue;
+                Item item = new Item();
+                item.Kind = "BuyProduct";
+                item.Group = state.RoomSubName;
+                item.Product = p;
+                item.Text = Words.Clean(p.CatalogName) + ", " + Words.Money((int)p.Price);
+                item.Distance = p.Price;
+                items.Add(item);
+            }
+            items.Sort(delegate(Item a, Item b)
+            {
+                if (a.Distance != b.Distance) return a.Distance < b.Distance ? -1 : 1;
+                return string.Compare(a.Text, b.Text);
+            });
+            return items;
+        }
+
+        private static List<Item> Categories()
+        {
+            List<Item> items = new List<Item>();
             List<BuildBuyProduct> catalog = Catalog();
             foreach (BuildBuyProduct.eBuyCategory cat in Enum.GetValues(typeof(BuildBuyProduct.eBuyCategory)))
             {
@@ -158,7 +297,7 @@ namespace Sims3Access
                 if (n == 0) continue;
                 Item item = new Item();
                 item.Kind = "BuyCategory";
-                item.Group = "Buy";
+                item.Group = "By function";
                 item.BuyFlag = flag;
                 item.Text = CategoryWords(cat.ToString(), "kBuyCategory") + ", " + n + " items";
                 items.Add(item);
@@ -169,7 +308,7 @@ namespace Sims3Access
             {
                 Item other = new Item();
                 other.Kind = "BuyCategory";
-                other.Group = "Buy";
+                other.Group = "By function";
                 other.BuyFlag = kOtherCategory;
                 other.Text = "Other, " + others + " items";
                 items.Add(other);
@@ -274,6 +413,100 @@ namespace Sims3Access
             return items;
         }
 
+        /// <summary>
+        /// Catalogue search: every buyable product whose name contains all the
+        /// words typed (in any order, any case), then those whose description
+        /// does. Results are ordinary products - Enter picks a room, Space reads
+        /// the description - grouped by the category they live under.
+        /// </summary>
+        public static List<Item> Search(BuyState state)
+        {
+            // Three tiers, best first: every word typed starts a word of the
+            // name ("car" finds "Car" and "Cargo", not "Scarab"); the name
+            // merely contains them; the description has them as words.
+            // Price-0 products are left out: they are spawners and community
+            // buildings that cannot be bought for a home ("car" listed 269
+            // results, a scarab spawner and a diner first).
+            List<Item> best = new List<Item>();
+            List<Item> byName = new List<Item>();
+            List<Item> byDescription = new List<Item>();
+            string[] words = (state.Query ?? "").ToLower().Split(new char[] { ' ', ',' },
+                StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0) return byName;
+            foreach (BuildBuyProduct p in Catalog())
+            {
+                float price = 0f;
+                try { price = p.Price; } catch { }
+                if (price <= 0f) continue;
+                string name = Words.Clean(p.CatalogName) ?? "";
+                string lower = name.ToLower();
+                bool starts = true, inName = true;
+                foreach (string w in words)
+                {
+                    if (lower.IndexOf(w) < 0) { inName = false; starts = false; break; }
+                    if (!StartsAWord(lower, w)) starts = false;
+                }
+                bool inDescription = false;
+                if (!inName && byDescription.Count < 60)
+                {
+                    string d = null;
+                    try { d = Words.Clean(p.Description); } catch { }
+                    if (!string.IsNullOrEmpty(d))
+                    {
+                        d = d.ToLower();
+                        inDescription = true;
+                        foreach (string w in words) if (!StartsAWord(d, w)) { inDescription = false; break; }
+                    }
+                }
+                if (!inName && !inDescription) continue;
+                Item item = new Item();
+                item.Kind = "BuyProduct";
+                item.Product = p;
+                item.Group = starts ? "Best matches" : inName ? "Name matches" : "Description matches";
+                item.Text = name + ", " + Words.Money((int)price) + ", " + CategoryOf(p);
+                item.Distance = price;
+                (starts ? best : inName ? byName : byDescription).Add(item);
+                if (best.Count + byName.Count + byDescription.Count >= 300) break;
+            }
+            Comparison<Item> byPrice = delegate(Item a, Item b)
+            {
+                if (a.Distance != b.Distance) return a.Distance < b.Distance ? -1 : 1;
+                return string.Compare(a.Text, b.Text);
+            };
+            best.Sort(byPrice);
+            byName.Sort(byPrice);
+            byDescription.Sort(byPrice);
+            best.AddRange(byName);
+            best.AddRange(byDescription);
+            Bootstrap.Log("catalogue search '" + state.Query + "': " + best.Count + " results");
+            return best;
+        }
+
+        /// <summary>Whether w appears at the start of a word in text.</summary>
+        private static bool StartsAWord(string text, string w)
+        {
+            int at = text.IndexOf(w);
+            while (at >= 0)
+            {
+                if (at == 0 || !char.IsLetterOrDigit(text[at - 1])) return true;
+                at = text.IndexOf(w, at + 1);
+            }
+            return false;
+        }
+
+        /// <summary>The first menu category a product sits in, in words.</summary>
+        private static string CategoryOf(BuildBuyProduct p)
+        {
+            foreach (BuildBuyProduct.eBuyCategory cat in Enum.GetValues(typeof(BuildBuyProduct.eBuyCategory)))
+            {
+                uint flag = (uint)cat;
+                if (flag == 0 || (flag & (flag - 1)) != 0) continue;
+                if (SkipCategory(flag) || cat == BuildBuyProduct.eBuyCategory.kBuyCategoryDefault) continue;
+                if ((p.BuyCategoryFlags & flag) != 0) return CategoryWords(cat.ToString(), "kBuyCategory");
+            }
+            return "Other";
+        }
+
         /// <summary>The product's catalog description, for Space.</summary>
         public static string Describe(BuildBuyProduct p)
         {
@@ -297,6 +530,13 @@ namespace Sims3Access
             List<Item> items = new List<Item>();
             Lot lot = Home();
             string what = Words.Clean(state.Product.CatalogName);
+            // Exact placement first: the build cursor (also Ctrl+Alt+B).
+            Item cursor = new Item();
+            cursor.Kind = "BuyCursor";
+            cursor.Group = what;
+            cursor.Product = state.Product;
+            cursor.Text = "Place with the build cursor, tile by tile. Also Ctrl+Alt+B";
+            items.Add(cursor);
             if (lot == null)
             {
                 items.Add(Info("Your household has no home lot to place things on", what));
@@ -342,6 +582,8 @@ namespace Sims3Access
         /// </summary>
         private static string RoomWords(Lot lot, int room)
         {
+            string label = RoomLabel(lot, room);
+            if (label != null) return label;
             List<GameObject> inside = null;
             try { inside = lot.GetObjectsInRoom<GameObject>(room); } catch { }
             List<GameObject> named = new List<GameObject>();
@@ -375,10 +617,69 @@ namespace Sims3Access
 
         private static string LevelWords(int level)
         {
-            if (level == 0) return "ground floor";
-            if (level == 1) return "upstairs";
-            if (level < 0) return "basement";
-            return "floor " + (level + 1);
+            return FloorName(ActiveOrHomeLot(), level).ToLower();
+        }
+
+        private static Lot ActiveOrHomeLot()
+        {
+            Lot lot = null;
+            try { lot = LotManager.ActiveLot; } catch { }
+            if (lot == null || lot.IsWorldLot)
+            {
+                try { Sim s = Who.Active(); lot = s == null ? null : s.LotHome; } catch { }
+            }
+            return lot;
+        }
+
+        /// <summary>
+        /// The level the front door stands on. On a foundation the game numbers
+        /// the ground floor 1, so "level 1" said "Floor 2" for the kitchen.
+        /// </summary>
+        public static int GroundLevel(Lot lot)
+        {
+            try
+            {
+                Door front = lot == null ? null : lot.GetFrontDoor(eFrontDoorType.kFrontDoorTypeDefault);
+                if (front != null)
+                {
+                    LotLocation at = LotLocation.Invalid;
+                    World.GetLotLocation(front.Position, ref at);
+                    if (at != LotLocation.Invalid) return at.mLevel;
+                }
+            }
+            catch
+            {
+            }
+            return 0;
+        }
+
+        /// <summary>"Ground floor", "Floor 2", "Basement" - counted from the front door's level.</summary>
+        public static string FloorName(Lot lot, int level)
+        {
+            int n = level - GroundLevel(lot);
+            if (n == 0) return "Ground floor";
+            if (n < 0) return n == -1 ? "Basement" : "Basement level " + (-n);
+            return "Floor " + (n + 1);
+        }
+
+        // ------------------------------------------------------- room labels
+        // Ctrl+Alt+J names the room at the build cursor (Sims 4 Access's room
+        // labels). Kept for this session: a script mod cannot write files.
+        private static readonly Dictionary<string, string> sRoomLabels = new Dictionary<string, string>();
+
+        public static void SetRoomLabel(Lot lot, int room, string label)
+        {
+            if (lot == null || room <= 0) return;
+            string key = lot.LotId + ":" + room;
+            if (string.IsNullOrEmpty(label)) sRoomLabels.Remove(key);
+            else sRoomLabels[key] = label;
+        }
+
+        public static string RoomLabel(Lot lot, int room)
+        {
+            if (lot == null || room <= 0) return null;
+            string label;
+            return sRoomLabels.TryGetValue(lot.LotId + ":" + room, out label) ? label : null;
         }
 
         /// <summary>A point inside the room for the placement search to start from.</summary>
@@ -425,6 +726,41 @@ namespace Sims3Access
             }
             catch
             {
+            }
+            // No things and no door (a room just built): find a tile of it on
+            // the lot grid, nearest the lot's middle first, any floor.
+            try
+            {
+                LotLocation mid = LotLocation.Invalid;
+                World.GetLotLocation(lot.Position, ref mid);
+                int cx = mid == LotLocation.Invalid ? 30 : mid.mX, cz = mid == LotLocation.Invalid ? 30 : mid.mZ;
+                int[] levels = { 0, 1, 2, 3, -1, 4 };
+                for (int r = 0; r <= 60; r++)
+                {
+                    foreach (int level in levels)
+                    {
+                        for (int dx = -r; dx <= r; dx++)
+                        {
+                            for (int dz = -r; dz <= r; dz++)
+                            {
+                                if (Math.Max(Math.Abs(dx), Math.Abs(dz)) != r) continue;
+                                LotLocation l = new LotLocation(cx + dx, cz + dz, (sbyte)level, 0);
+                                int id = 0;
+                                try { id = World.GetRoomId(lot.LotId, l); } catch { continue; }
+                                if (id != room) continue;
+                                Vector3 a = Vector3.Zero, b = Vector3.Zero;
+                                World.GetWorldPosition(lot.LotId, l, ref a);
+                                World.GetWorldPosition(lot.LotId, new LotLocation(cx + dx + 1, cz + dz + 1, (sbyte)level, 0), ref b);
+                                start = new Vector3((a.x + b.x) / 2f, a.y, (a.z + b.z) / 2f);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("room tile search failed: " + ex.Message);
             }
             return false;
         }
@@ -634,6 +970,124 @@ namespace Sims3Access
                 Bootstrap.Log("buy failed: " + ex);
                 Bootstrap.Say("Could not buy " + name + ".");
             }
+        }
+
+        // ------------------------------------------------- build cursor support
+
+        /// <summary>The object last picked in the catalogue, for the build cursor.</summary>
+        public static BuildBuyProduct Chosen;
+
+        /// <summary>The object the last purchase made (null once undone).</summary>
+        public static GameObject LastBought
+        {
+            get { return (sLastBought != null && !sLastBought.HasBeenDestroyed) ? sLastBought : null; }
+        }
+
+        /// <summary>"Room with sofa and TV": a room named by what is in it.</summary>
+        public static string DescribeRoom(Lot lot, int room)
+        {
+            return RoomWords(lot, room);
+        }
+
+        /// <summary>
+        /// Buy and place at an exact spot and facing (the build cursor). The
+        /// game checks the spot first; nothing is charged if it refuses.
+        /// </summary>
+        public static void PurchaseAt(BuildBuyProduct product, Vector3 pos, Vector3 fwd, string where)
+        {
+            Simulator.AddObject(new Sims3.Gameplay.OneShotFunctionTask(delegate
+            {
+                string name = Words.Clean(product.CatalogName);
+                try
+                {
+                    Sim sim = Who.Active();
+                    Household household = sim == null ? null : sim.Household;
+                    if (household == null) { Bootstrap.Say("There is no household to pay for it."); return; }
+                    int price = (int)product.Price;
+                    bool free = false;
+                    try { free = Responder.Instance.BuyModel.NoCharge(); } catch { }
+                    if (!free && household.FamilyFunds < price)
+                    {
+                        Bootstrap.Say("Not enough money for " + name + ". It costs " + Words.Money(price) +
+                                      " and you have " + Words.Money(household.FamilyFunds) + ".");
+                        return;
+                    }
+                    GameObject obj = GlobalFunctions.CreateObject(product.ProductResourceKey,
+                        Vector3.OutOfWorld, 0, Vector3.UnitZ) as GameObject;
+                    if (obj == null) { Bootstrap.Say("Could not create " + name + "."); return; }
+                    if (!World.TestObjectPlacement(obj.ObjectId, TestObjectPlacementBooleans.None, pos, fwd))
+                    {
+                        try { obj.Destroy(); } catch { }
+                        Bootstrap.Say(name + " no longer fits there. Nothing was charged.");
+                        return;
+                    }
+                    obj.SetPosition(pos);
+                    obj.SetForward(fwd);
+                    Record(obj, household, free, price, name);
+                    Bootstrap.Log("buy: placed " + name + " by cursor at " + pos.x + "," + pos.y + "," + pos.z);
+                    Bootstrap.Say(name + " placed " + where + ". " +
+                                  (free ? "" : Words.Money(price) + " spent, " + Words.Money(household.FamilyFunds) + " left."));
+                }
+                catch (Exception ex)
+                {
+                    Bootstrap.Log("cursor purchase failed: " + ex);
+                    Bootstrap.Say("Could not buy " + name + ".");
+                }
+            }));
+        }
+
+        /// <summary>Buy mode's own purchase bookkeeping, shared by both ways of placing.</summary>
+        private static void Record(GameObject obj, Household household, bool free, int price, string name)
+        {
+            obj.SetFlags(GameObject.FlagField.JustPurchased, true);
+            try
+            {
+                FieldInfo f = typeof(GameObject).GetField("sNewPurchases",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (f != null)
+                {
+                    List<GameObject> list = f.GetValue(null) as List<GameObject>;
+                    if (list == null) { list = new List<GameObject>(); f.SetValue(null, list); }
+                    list.Add(obj);
+                }
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("new purchase list unavailable: " + ex.Message);
+            }
+            if (!free) household.ModifyFamilyFunds(-price);
+            try { GameObject.DepreciateNewPurchasesAndSendBoughtEvent(); }
+            catch (Exception ex) { Bootstrap.Log("bought event failed: " + ex.Message); }
+            sLastBought = obj;
+            sLastPrice = free ? 0 : price;
+            sLastName = name;
+        }
+
+        /// <summary>Sell an object for its current value, as buy mode's sell does.</summary>
+        public static void Sell(GameObject obj)
+        {
+            Simulator.AddObject(new Sims3.Gameplay.OneShotFunctionTask(delegate
+            {
+                string name = null;
+                try { name = Words.Clean(obj.GetLocalizedName()); } catch { }
+                try
+                {
+                    if (obj.HasBeenDestroyed) { Bootstrap.Say("It is already gone."); return; }
+                    Sim sim = Who.Active();
+                    int value = 0;
+                    try { value = obj.Value; } catch { }
+                    obj.Destroy();
+                    if (sim != null && sim.Household != null && value > 0) sim.Household.ModifyFamilyFunds(value);
+                    if (ReferenceEquals(obj, sLastBought)) sLastBought = null;
+                    Bootstrap.Log("cursor: sold " + name + " for " + value);
+                    Bootstrap.Say(name + " sold for " + Words.Money(value) + ".");
+                }
+                catch (Exception ex)
+                {
+                    Bootstrap.Log("sell failed: " + ex.Message);
+                    Bootstrap.Say("Could not sell " + name + ".");
+                }
+            }));
         }
 
         /// <summary>Take back the last purchase and refund it in full.</summary>

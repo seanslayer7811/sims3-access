@@ -105,6 +105,15 @@ namespace Sims3Access
         public static void Log(string message)
         {
             if (!sOpen) return;
+            // Every line but speech gets a timestamp, so a log reads as a
+            // timeline (which key, which screen, how long a load took). SAY
+            // lines stay bare: the companion only speaks a line whose "SAY "
+            // is within its first few characters.
+            if (message != null && !message.StartsWith("SAY "))
+            {
+                try { message = DateTime.Now.ToString("HH:mm:ss.fff") + " " + message; }
+                catch { }
+            }
             string safe;
             try { safe = Ascii(message); }
             catch { safe = message; }
@@ -235,6 +244,9 @@ namespace Sims3Access
         /// <summary>The heading this sits under, e.g. "Age" or "Body Modifiers".</summary>
         public string Group;
 
+        /// <summary>Scanner Objects: the object's type ("Plumbing", "Seating").</summary>
+        public string Subgroup;
+
         /// <summary>True for the heading itself, so it can be jumped between.</summary>
         public bool IsHeading;
 
@@ -269,6 +281,31 @@ namespace Sims3Access
         /// <summary>A candidate in the map destination picker.</summary>
         public IMapTagPickerInfo MapPick;
 
+        /// <summary>Main menu: a saved game to load, or a town to start in.</summary>
+        public Sims3.UI.GameEntry.SaveGameMetadata Save;
+        public Sims3.UI.GameEntry.WorldFileMetadata World;
+
+        /// <summary>A trait row in the trait picker.</summary>
+        public ITraitEntryInfo Trait;
+
+        /// <summary>A lifetime wish in Create-a-Sim's wish list.</summary>
+        public Sims3.UI.Hud.IInitialMajorWish Wish;
+
+        /// <summary>Accessibility menu: what Enter does, and the action it is about.</summary>
+        public string Command;
+        public Sims3.Gameplay.Interactions.InteractionInstance Interaction;
+
+        /// <summary>A portrait in Create-a-Sim's pre-made Sims bin.</summary>
+        public ItemGridCellItem BinCell;
+
+        /// <summary>Edit Relationships: a pair of Sims, or one relationship choice.</summary>
+        public Sims3.UI.CAS.CAFThumb Thumb1;
+        public Sims3.UI.CAS.CAFThumb Thumb2;
+        public Button ChoiceButton;
+
+        /// <summary>Create-a-Sim: which household member (by index) this is.</summary>
+        public int HouseholdIndex = -1;
+
         /// <summary>A row of the Telephone Services list.</summary>
         public Sims3.UI.ServiceInfo Service;
 
@@ -280,6 +317,8 @@ namespace Sims3Access
         public uint BuyFlag;
         public ulong BuySubFlag;
         public Sims3.SimIFace.BuildBuy.BuildBuyProduct Product;
+        // Build menu: a floor pattern (BuildBuyPreset), a door or window product.
+        public Sims3.SimIFace.BuildBuy.BuildBuyPreset Preset;
         public int RoomId;
         public int RoomLevel;
 
@@ -290,6 +329,9 @@ namespace Sims3Access
         {
             get { return Target != null; }
         }
+
+        // An Options slider's setting text ("Off", "Low"), read after a change.
+        public WindowBase ValueText;
 
         /// <summary>How it should be read aloud.</summary>
         /// <summary>
@@ -327,6 +369,8 @@ namespace Sims3Access
 
                 if (Kind == "TextEdit")
                     return Text + ", edit field" + state;
+                if (Kind == "Checkbox")
+                    return Text + ", checkbox, " + (Selected ? "checked" : "not checked");
                 if (Clickable) return Text + ", button" + state;
                 return Text;
             }
@@ -395,6 +439,11 @@ namespace Sims3Access
         private const int kVkK = 75;
         private const int kVkN = 78;
         private const int kVkP = 80;
+        // Shift+L: catalogue search. Checked against the game's trigger maps
+        // (UI.package): L alone is day/night and Ctrl/Alt+L are debug keys,
+        // but nothing is bound to Shift+L. (Shift+F is camera-down, Ctrl+F
+        // build mode's quarter-tile toggle.)
+        private const int kVkL = 76;
         private const int kVkR = 82;
         private const int kVkT = 84;
 
@@ -515,6 +564,108 @@ namespace Sims3Access
 
         private static MenuReader sInstance;
 
+        // Attempt count at which to re-read the current screen quietly; 0 = none.
+        private int mRefreshAt;
+
+        /// <summary>
+        /// Re-read this screen in about a second, keeping the cursor: for lists
+        /// the game fills in over several frames (the pre-made Sims bin), which
+        /// used to need Escape.
+        /// </summary>
+        public static void RefreshSoon()
+        {
+            if (sInstance == null) return;
+            if (sInstance.mRefreshAt == 0) sInstance.mRefreshAt = sInstance.mAttempts + 60;
+        }
+
+        /// <summary>True while the loading screen is up and has been announced.</summary>
+        private bool mLoadingSaid;
+
+        /// <summary>Set once any menu has been read; ends the startup heartbeat.</summary>
+        private bool mHeardFirstMenu;
+
+        /// <summary>Between the loading screen closing and the first screen.</summary>
+        private bool mAwaitingWorld;
+
+        /// <summary>When the current loading phase began, for the debug log.</summary>
+        private DateTime mLoadingSince = DateTime.MinValue;
+        private DateTime mRescanStart = DateTime.MinValue;
+
+        /// <summary>Ctrl+Alt+Space: the live-mode scanner is switched off.</summary>
+        private bool mScannerOff;
+
+        // Main menu Delete Town button id (MainMenu.Init), and the flag that
+        // makes its confirmation open on Cancel.
+        private const uint kDeleteTownButtonId = 3604647192u;
+        private bool mConfirmDestructive;
+
+        // When Shift, Ctrl and Alt were last pressed, and when any other key
+        // was. A modifier counts as held for a key if it was pressed after the
+        // previous ordinary key and within the last few seconds.
+        private DateTime mShiftAt = DateTime.MinValue;
+        private DateTime mCtrlAt = DateTime.MinValue;
+        private DateTime mAltAt = DateTime.MinValue;
+        private DateTime mOtherKeyAt = DateTime.MinValue;
+        private const double kModifierSeconds = 5;
+        private bool mShiftOnlyForKey;
+
+        /// <summary>Record a modifier press. True if the key was a modifier.</summary>
+        private bool mQuietKeys;      // Ctrl+Alt+L: stop logging every key
+        private DateTime mOffReminderAt = DateTime.MinValue;
+        private string mReturnToKind; // the Create-a-Sim item to land on when a sub-screen closes
+        private bool mCollectCut;     // this screen read hit its time limit
+        private DateTime mAutoSetupUntil = DateTime.MinValue;
+        private const uint kChangeActiveHouseholdId = 1404022082u;
+
+        /// <summary>
+        /// A town loaded with no family being played lands in Edit Town. Open
+        /// the family list straight away - press Change Active Household, as
+        /// the player would - so the first thing heard is who to play.
+        /// </summary>
+        private void AutoOpenHouseholdChoice()
+        {
+            if (mAutoSetupUntil == DateTime.MinValue) return;
+            if (DateTime.Now > mAutoSetupUntil || HouseholdChoiceScreen.IsOpen()) { mAutoSetupUntil = DateTime.MinValue; return; }
+            if (mIsModal) return;      // a lesson or message first; wait for it
+            bool nobody = true;
+            try { nobody = Sims3.Gameplay.CAS.Household.ActiveHousehold == null; } catch { }
+            if (!nobody) { mAutoSetupUntil = DateTime.MinValue; return; }
+            foreach (Item it in mItems)
+            {
+                Button b = it.Target as Button;
+                if (b == null || it.Id != kChangeActiveHouseholdId) continue;
+                mAutoSetupUntil = DateTime.MinValue;
+                Bootstrap.Log("no household in play: opening the household list");
+                Bootstrap.Say("No family is being played. Choose one.");
+                PressButton(b);
+                mSurfaceHandle = 0u;
+                return;
+            }
+        }
+
+        private bool NoteModifier(int key)
+        {
+            DateTime now = DateTime.Now;
+            switch (key)
+            {
+                case 16: case 160: case 161: mShiftAt = now; return true;
+                case 17: case 162: case 163: mCtrlAt = now; return true;
+                case 18: case 164: case 165: mAltAt = now; return true;
+            }
+            return false;
+        }
+
+        private bool Held(DateTime at)
+        {
+            return at > mOtherKeyAt && (DateTime.Now - at).TotalSeconds < kModifierSeconds;
+        }
+
+        /// <summary>Exactly this combination of modifiers is held, by the press record.</summary>
+        private bool ModifiersHeld(bool ctrl, bool alt, bool shift)
+        {
+            return Held(mCtrlAt) == ctrl && Held(mAltAt) == alt && Held(mShiftAt) == shift;
+        }
+
         /// <summary>True when the surface is a modal dialog, which activates differently.</summary>
         private bool mIsModal;
 
@@ -550,7 +701,60 @@ namespace Sims3Access
         private WindowBase mExpanded;
         private string mExpandedName;
 
+        /// <summary>
+        /// Debug wrapper round each frame's work: logs any frame where the mod
+        /// itself took long enough to cause a visible hitch (the game runs its
+        /// scripts on one thread, so time spent here is time the game waits),
+        /// and an "alive" line every ~30 s so a stall in the log can be told
+        /// apart from a mod that stopped.
+        /// </summary>
+        private DateTime mLastFrameAt = DateTime.MinValue;
+        private double mLastFrameMs;
+        private string mLastFrameWhere;
+
         public override void Simulate()
+        {
+            DateTime began = DateTime.Now;
+            // A freeze shows as a gap between frames. Say how long the game did
+            // not run the mod, and what the mod's last frame was doing and how
+            // long it took - so a stall can be told apart from the mod's own
+            // work (a slow last frame) and from the game's (a quick one).
+            if (mLastFrameAt != DateTime.MinValue && mHeardFirstMenu && !mLoadingSaid)
+            {
+                double gap = (began - mLastFrameAt).TotalSeconds;
+                if (gap > 3)
+                {
+                    Bootstrap.Log("STALL: the game did not run the mod for " + gap.ToString("0.0") + " s. " +
+                                  "The mod's last frame took " + (int)mLastFrameMs + " ms on " + (mLastFrameWhere ?? "?") +
+                                  ", game " + (Alerts.SpeedWords() ?? "speed unknown"));
+                }
+            }
+            try
+            {
+                SimulateBody();
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("frame failed: " + ex);
+            }
+            double ms = (DateTime.Now - began).TotalMilliseconds;
+            mLastFrameAt = DateTime.Now;
+            mLastFrameMs = ms;
+            mLastFrameWhere = mScreenName;
+            if (ms >= 50)
+            {
+                Bootstrap.Log("SLOW frame " + (int)ms + " ms on " + (mScreenName ?? "?") +
+                              " (" + mItems.Count + " items, loading " + mLoadingSaid + ")");
+            }
+            if (mAttempts % 1800 == 0 && mHeardFirstMenu)
+            {
+                Bootstrap.Log("alive tick " + mAttempts + " on " + (mScreenName ?? (mIsModal ? "dialog" : "screen")) +
+                              ", " + mItems.Count + " items, modal " + mIsModal +
+                              ", loading " + mLoadingSaid + ", awaiting town " + mAwaitingWorld);
+            }
+        }
+
+        private void SimulateBody()
         {
             // Do a little work, then RETURN. Never Simulator.Sleep here.
             //
@@ -578,8 +782,17 @@ namespace Sims3Access
                 // a pie menu appears over whatever else is on screen and is the
                 // only thing the player can act on while it is up.
                 Screens.Register(new PieMenuScreen());
+                // A modal over Create-a-Sim: must be offered the screen first.
+                Screens.Register(new TraitPickerScreen());
+                // Only while the MainMenu window is visible, so it never
+                // competes with anything in a running game.
+                Screens.Register(new MainMenuScreen());
                 Screens.Register(new LotScreen());
+                // Panels inside Create-a-Sim: before CAS itself.
+                Screens.Register(new SimBinScreen());
+                Screens.Register(new FamilyScreen());
                 Screens.Register(new CatalogScreen());
+                Screens.Register(new HouseholdChoiceScreen());
                 Screens.Register(new CasScreen());
                 // Before the scanner: the map picker opens during play, and
                 // the scanner would otherwise claim the screen first.
@@ -589,6 +802,59 @@ namespace Sims3Access
                 Bootstrap.Log("screen providers registered");
             }
             mAttempts++;
+
+            // Steps waiting a moment (look mode, the build tools), in real
+            // time so a paused game cannot hold them up.
+            try { Later.Tick(); }
+            catch (Exception ex) { Bootstrap.Log("later tick failed: " + ex.Message); }
+
+            // Letters typed last frame: echo them, and put them in the box
+            // if the game did not.
+            try { ProcessPendingEdits(); }
+            catch (Exception ex) { Bootstrap.Log("typing failed: " + ex.Message); }
+
+            // A catalogue search whose box has just closed.
+            try { FinishCatalogSearch(); }
+            catch (Exception ex) { Bootstrap.Log("search failed: " + ex); }
+            try { FinishRoomLabel(); }
+            catch (Exception ex) { Bootstrap.Log("room label failed: " + ex); }
+            try { AutoOpenHouseholdChoice(); }
+            catch (Exception ex) { Bootstrap.Log("auto game setup failed: " + ex.Message); }
+            try { WatchCursorMode(); }
+            catch (Exception ex) { Bootstrap.Log("cursor mode watch failed: " + ex.Message); }
+
+            // F2: entering the game's buy mode opens the catalogue.
+            if (mAttempts % kCheckEveryFrames == 0 && mHeardFirstMenu)
+            {
+                try { WatchGameBuyMode(); }
+                catch (Exception ex) { Bootstrap.Log("buy mode watch failed: " + ex.Message); }
+            }
+
+            // A save the player asked to load: did loading actually start?
+            if (mAttempts % kCheckEveryFrames == 0)
+            {
+                try
+                {
+                    WindowBase modal = UIManager.GetModalWindow();
+                    bool dialogUp = modal != null && modal.Visible;
+                    MainMenuScreen.WatchPendingLoad(Loading.Active(), dialogUp);
+                }
+                catch (Exception ex)
+                {
+                    Bootstrap.Log("load watch failed: " + ex.Message);
+                }
+            }
+
+            // Heartbeat until the first menu is read: if the game ever hangs
+            // during startup again, this says whether the mod was still
+            // ticking (the game is stuck) or not (the mod is). ~every 5 s.
+            if (!mHeardFirstMenu && mAttempts % 300 == 0)
+            {
+                Bootstrap.Log("startup heartbeat " + DateTime.Now.ToString("HH:mm:ss") + " tick " + mAttempts +
+                              ", surface " + mSurfaceHandle +
+                              ", items " + (mItems == null ? -1 : mItems.Count) +
+                              ", loading " + Loading.Active());
+            }
 
             // Look for a change a few times a second, NOT every frame.
             //
@@ -604,6 +870,9 @@ namespace Sims3Access
             // instant no matter what this interval is.
             if (mPaused) return;
             if (mAttempts % kCheckEveryFrames != 0) return;
+            // Gentler still during start-up: nothing to read until the first
+            // dialog or the main menu, and the game is busiest then.
+            if (!mHeardFirstMenu && mAttempts % (kCheckEveryFrames * 3) != 0) return;
 
             // Its own try: a failure narrating the Sim must never stop the
             // screen from being read.
@@ -625,6 +894,56 @@ namespace Sims3Access
                         return;
                     }
                     mArmed = true;
+                }
+
+                // Loading outranks everything, even a modal: the dialog that
+                // started the load lingers with its buttons disabled, and the
+                // loading screen is an object-finding mini-game of unlabelled
+                // image buttons. Say what is loading, once, and wait.
+                // ...unless a dialog that can still be answered is up: a failed
+                // load or travel reports its error while the screen is there.
+                if (Loading.Active() && !LiveModalUp())
+                {
+                    if (!mLoadingSaid)
+                    {
+                        mLoadingSaid = true;
+                        mItems = Loading.Items();
+                        mIndex = 0;
+                        mMenu = null;
+                        // Whatever was open in the world before travelling is
+                        // gone with it.
+                        mPie = null;
+                        mBuy = null;
+                        mScanner = false;
+                        mIsModal = false;
+                        mScreenName = "Loading";
+                        mSurfaceHandle = 0u;
+                        mLoadingSince = DateTime.Now;
+                        Bootstrap.Log("loading screen up: " + mItems[0].Text);
+                        Bootstrap.Say(mItems[0].Text + ".");
+                    }
+                    else if (mAttempts % 200 == 0)
+                    {
+                        // The tip changes every ten seconds; keep it current
+                        // for whoever presses Down.
+                        List<Item> fresh = Loading.Items();
+                        if (fresh.Count >= mItems.Count) mItems = fresh;
+                        if (mIndex >= mItems.Count) mIndex = 0;
+                    }
+                    return;
+                }
+                if (mLoadingSaid)
+                {
+                    mLoadingSaid = false;
+                    mSurfaceHandle = 0u;
+                    // The town still takes ~25 s to set up after the loading
+                    // screen closes, with nothing on screen; that silence was
+                    // heard as a hang. Keep saying so until a screen appears.
+                    mAwaitingWorld = true;
+                    Bootstrap.Log("loading screen gone after " +
+                                  (int)(DateTime.Now - mLoadingSince).TotalSeconds + " s");
+                    mLoadingSince = DateTime.Now;
+                    Bootstrap.Say("Setting up the town, please wait.");
                 }
 
                 // A modal wins: while one is up it is the only thing that can be
@@ -665,6 +984,25 @@ namespace Sims3Access
                         }
                         if (dead) surface = null;
                     }
+                    if (surface != null && AnsweredDialogLingering(surface))
+                    {
+                        if (!mSpentSaid)
+                        {
+                            mSpentSaid = true;
+                            mSpentItems = new List<Item>();
+                            Item wait = new Item();
+                            wait.Kind = "Info";
+                            wait.Text = "Please wait";
+                            mItems = new List<Item>();
+                            mItems.Add(wait);
+                            mIndex = 0;
+                            mMenu = surface;
+                            mIsModal = false;
+                            Bootstrap.Log("answered dialog still drawn; waiting");
+                            Bootstrap.Say("Please wait.");
+                        }
+                        return;
+                    }
                     if (surface != null) what = "dialog";
                     mIsModal = surface != null;
                 }
@@ -681,6 +1019,14 @@ namespace Sims3Access
                     // game is in, so read that and let the tree say what it is.
                     surface = FindByType(main, "MainMenu", 0);
                     what = "Main menu";
+                    // During start-up, before the first dialog or the main
+                    // menu, there is nothing to read - and walking the whole
+                    // window tree three times a second on the game's own thread
+                    // was the one heavy thing the mod did while start-up
+                    // stalled (the heartbeat showed the mod alive through those
+                    // stalls). Until something real appears, only dialogs and
+                    // the main menu are looked for.
+                    if (surface == null && !mHeardFirstMenu) return;
                     if (surface == null)
                     {
                         try { surface = UIManager.GetUITopWindow(); }
@@ -710,12 +1056,84 @@ namespace Sims3Access
                 // Comparing handles is cheap; rescanning is not. Only re-read
                 // when the thing in front has actually changed.
                 uint handle = HandleOf(surface);
-                if (handle == mSurfaceHandle) return;
+                if (handle == mSurfaceHandle)
+                {
+                    // A provider asked for a quiet re-read (a list still
+                    // filling in): same screen, same place, nothing announced.
+                    if (mRefreshAt > 0 && mAttempts >= mRefreshAt && !mTyping)
+                    {
+                        mRefreshAt = 0;
+                        int at = mIndex;
+                        Rescan();
+                        if (at < mItems.Count) mIndex = at;
+                    }
+                    // The scanner keeps itself current: Sims come and go and
+                    // the list made at load said "Sims, empty" until something
+                    // forced a re-read. Quietly, every few seconds, when no key
+                    // has been pressed for a moment, staying on the same thing.
+                    // Only the scanner's own list, not the whole screen (that
+                    // walk made a 70-100 ms hitch every few seconds), and never
+                    // while paused, when nothing can have moved.
+                    else if (mScanner && InScannerProper() && !mTyping && !mScannerOff && !mHudBrowse &&
+                             !Alerts.Paused &&
+                             (DateTime.Now - mLastScanRefresh).TotalSeconds > 6 &&
+                             (DateTime.Now - mOtherKeyAt).TotalSeconds > 1.5)
+                    {
+                        mLastScanRefresh = DateTime.Now;
+                        QuietScannerRefresh();
+                    }
+                    if (mSpentSaid)
+                    {
+                        // Re-enabled after all (the trait picker greys out its
+                        // parent dialog while it opens): read it again.
+                        List<Item> held = mItems;
+                        mItems = mSpentItems;
+                        bool still = ModalSpent();
+                        mItems = held;
+                        if (!still)
+                        {
+                            mSpentSaid = false;
+                            mSurfaceHandle = 0u;
+                        }
+                    }
+                    else if (ModalSpent())
+                    {
+                        {
+                            mSpentSaid = true;
+                            mSpentItems = mItems;
+                            Item wait = new Item();
+                            wait.Kind = "Info";
+                            wait.Text = "Please wait";
+                            mItems = new List<Item>();
+                            mItems.Add(wait);
+                            mIndex = 0;
+                            Bootstrap.Log("dialog answered, waiting for what it started");
+                            Bootstrap.Say("Please wait.");
+                        }
+                    }
+                    return;
+                }
+                mSpentSaid = false;
+
+                // Leaving the scanner for a dialog (a phone message, a
+                // notification): remember where it was, to come back there
+                // instead of the top of the category list.
+                if (mScanner && mIndex >= 0 && mIndex < mItems.Count)
+                {
+                    mScanMemObj = (object)mItems[mIndex].Obj ?? mItems[mIndex].Text;
+                    mScanMemGroup = mItems[mIndex].Group;
+                    mScanMemDepth = mScanDepth;
+                    mScanMemType = mScanType;
+                    mScanMemAt = DateTime.Now;
+                }
 
                 mMenu = surface;
                 mIndex = 0;
                 mSpokenGroup = null;
                 mScreenName = null;
+                // A new screen or dialog ends moving through the game's
+                // controls: Tab then belongs to the dialog, not the HUD behind it.
+                mHudBrowse = false;
                 // Hook the new surface before reading it, so the very first key
                 // press on a dialog already works.
                 HookKeysOnce(surface);
@@ -750,6 +1168,12 @@ namespace Sims3Access
                 if (mScreenName == null && what == "dialog")
                 {
                     string title = FirstCaption(surface, 0);
+                    if (title != null && DoNotShowText().Length > 0 &&
+                        Squash(title) == DoNotShowText()) title = null;
+                    // When the message is also the first item it would be read
+                    // twice in a row; say it once, as the item.
+                    if (title != null && mItems.Count > 0 && mItems[mIndex].Text != null &&
+                        Squash(mItems[mIndex].Text).StartsWith(Squash(title))) title = null;
                     if (!string.IsNullOrEmpty(title)) name = "Dialog. " + title;
                 }
                 // The controls, once, on the first screen only. Repeating them at
@@ -760,7 +1184,75 @@ namespace Sims3Access
                     name = name + ". Up and down to move, enter to choose, " +
                            "backspace to go back";
                 }
-                if (mScanner) Bootstrap.Say(name + ". " + Current());
+                if (mAwaitingWorld)
+                {
+                    mAwaitingWorld = false;
+                    mAutoSetupUntil = DateTime.Now.AddSeconds(20);
+                    // Every town starts with the scanner on. Switched off in an
+                    // earlier town it stayed off - silently - and every arrow
+                    // press after that seemed to do nothing.
+                    if (mScannerOff)
+                    {
+                        mScannerOff = false;
+                        Bootstrap.Log("scanner back on for the new town");
+                    }
+                    name = "Town ready. " + name;
+                    Bootstrap.Log("town ready after " +
+                                  (int)(DateTime.Now - mLoadingSince).TotalSeconds + " s more");
+                }
+                // Scanner switched off: live mode is the game's, so stay quiet
+                // about it (dialogs and pie menus are still read).
+                // The confirmation after "Delete saved game": open on Cancel,
+                // never on Accept. A quick second Enter deleted a save.
+                // The game's "really delete this save?" after the player said
+                // Yes on the mod's own question: answer it, quietly.
+                bool aboutDeleting = false;
+                if (mIsModal && DateTime.Now < mAutoConfirmUntil)
+                {
+                    // Only the delete question itself, never some other dialog
+                    // that happened to open in those few seconds.
+                    foreach (Item it in mItems)
+                    {
+                        if ((it.Text ?? "").IndexOf("elete", StringComparison.OrdinalIgnoreCase) >= 0) { aboutDeleting = true; break; }
+                    }
+                    if (!aboutDeleting) { mAutoConfirmUntil = DateTime.MinValue; Bootstrap.Log("main menu: dialog is not the delete question; not answering it"); }
+                }
+                if (aboutDeleting)
+                {
+                    mAutoConfirmUntil = DateTime.MinValue;
+                    Bootstrap.Log("main menu: confirming the game's delete question");
+                    PressDialogOk();
+                    Bootstrap.Say((mDeletingName ?? "The save") + " deleted.");
+                    mSurfaceHandle = 0u;
+                    return;
+                }
+                if (mConfirmDestructive && mIsModal)
+                {
+                    mConfirmDestructive = false;
+                    for (int i = 0; i < mItems.Count; i++)
+                    {
+                        if (mItems[i].Target is Button && (mItems[i].Id == kCancelButtonId || IsCancel(mItems[i].Text)))
+                        {
+                            mIndex = i;
+                            break;
+                        }
+                    }
+                    Bootstrap.Log("destructive confirmation: cursor on Cancel");
+                }
+                // Back on Create-a-Sim from the trait picker (Accept, Tab or
+                // Escape): the cursor goes back to the traits step, not the top.
+                if (mReturnToKind != null && !mIsModal && mScreenName == "Create a Sim")
+                {
+                    for (int i = 0; i < mItems.Count; i++)
+                    {
+                        if (mItems[i].Kind == mReturnToKind) { mIndex = i; break; }
+                    }
+                    mReturnToKind = null;
+                }
+                if (mScanner && mScannerOff) { }
+                else if (CursorActive()) { }     // the cursor speaks for itself
+                else if (mSearchAuto && mIsModal && StartSearchTyping()) { }
+                else if (mScanner) Bootstrap.Say(name + ". " + ScanSay());
                 else Bootstrap.Say(name + ", " + mItems.Count + " items. " + Current());
             }
             catch (Exception ex)
@@ -832,7 +1324,11 @@ namespace Sims3Access
                     mLastCharFrame = mAttempts;
                     if (mCasEditing != CasField.None)
                     {
-                        if (key >= 32 && key <= 0xFFFF) mCasBuffer += (char)key;
+                        if (key >= 32 && key <= 0xFFFF)
+                        {
+                            mCasBuffer += (char)key;
+                            Bootstrap.Say(CharWord((char)key));
+                        }
                         return;
                     }
                     TypeCharacter(key);
@@ -845,6 +1341,17 @@ namespace Sims3Access
                 if (key == mLastKey && mAttempts == mLastKeyFrame) return;
                 mLastKey = key;
                 mLastKeyFrame = mAttempts;
+
+                // Debug: every key, with where the cursor was. Not while typing
+                // (that would put names and text into the log keystroke by
+                // keystroke).
+                if (!mTyping && !mQuietKeys)
+                {
+                    Bootstrap.Log("key " + KeyName(key) + " mods " + Field(args, "mArg3") +
+                                  " on " + (mScreenName ?? (mIsModal ? "dialog" : "screen")) +
+                                  " at " + (mIndex + 1) + "/" + mItems.Count +
+                                  (mItems.Count > mIndex && mIndex >= 0 ? " [" + mItems[mIndex].Kind + "]" : ""));
+                }
 
                 // While an edit field has focus the game needs every key, so
                 // only Escape is ours - it is the way back out.
@@ -862,14 +1369,196 @@ namespace Sims3Access
                         }
                         if (key == kVkBack && mCasBuffer.Length > 0)
                         {
+                            char gone = mCasBuffer[mCasBuffer.Length - 1];
                             mCasBuffer = mCasBuffer.Substring(
                                 0, mCasBuffer.Length - 1);
-                            Bootstrap.Say("deleted");
+                            Bootstrap.Say("Deleted " + CharWord(gone) +
+                                          (mCasBuffer.Length == 0 ? ", empty" : ", " + mCasBuffer));
                         }
+                        else if (key == kVkBack) Bootstrap.Say("Empty");
                         return;
                     }
-                    if (key == kVkEscape || key == kVkReturn) { StopTyping(); return; }
+                    if (key == kVkReturn && mSearchTyping)
+                    {
+                        // The search box: Enter finishes typing AND searches.
+                        // Ours alone: the dialog's own Enter would press OK
+                        // a second time.
+                        MarkHandled(args);
+                        StopTyping();
+                        mSearchTyping = false;
+                        PressDialogOk();
+                        return;
+                    }
+                    if (key == kVkEscape || key == kVkReturn) { StopTyping(); mSearchTyping = false; return; }
+                    // Tab or Shift+Tab leaves the field, as Sims 4 Access.
+                    if (key == 9)
+                    {
+                        MarkHandled(args);
+                        StopTyping();
+                        mSearchTyping = false;
+                        bool backTab = (Field(args, "mArg3") & 1) != 0 || Held(mShiftAt);
+                        Move(backTab ? -1 : 1);
+                        return;
+                    }
                     if (key == kVkBack) { Backspace(); return; }
+                    return;
+                }
+
+                // Ctrl+Alt+Space: the live-mode scanner on or off. Off, the
+                // game has its arrow keys, Enter, Space and the rest back in
+                // live mode; dialogs, pie menus and readouts still work.
+                int mods = Field(args, "mArg3");
+                // Modifier keys arrive as presses of their own (Alt repeats
+                // while held), but the following key's arg3 does NOT carry
+                // them: a real Ctrl+Alt+Space came through as plain Space and
+                // opened the pie menu. So remember when each was last pressed.
+                if (NoteModifier(key)) return;
+                // Ctrl+Alt+Space, but forgiving: Windows does not always deliver
+                // both modifiers (one try sent Ctrl alone before the Space; the
+                // Alt key-down never came), so Ctrl or Alt with Space counts.
+                bool ctrlAlt = (mods >= 0 && (mods & 6) != 0) || Held(mCtrlAt) || Held(mAltAt);
+                bool toggle = key == kVkSpace && ctrlAlt;
+                // Ctrl+Alt + a letter or digit: Sims 4 Access's shortcuts. Both
+                // modifiers are required here (by arg3 or by the press record):
+                // Ctrl alone with these letters is the game's (Ctrl+Z undo,
+                // Ctrl+F quarter tiles, Ctrl+G slots...).
+                bool ctrlHeld = (mods >= 0 && (mods & 2) != 0) || Held(mCtrlAt);
+                bool altHeld = (mods >= 0 && (mods & 4) != 0) || Held(mAltAt);
+                if (ctrlHeld && altHeld && key != kVkSpace && CtrlAltKey(key))
+                {
+                    MarkHandled(args);
+                    mOtherKeyAt = DateTime.Now;
+                    return;
+                }
+                // For these two only the modifiers the key itself carries count:
+                // a stray Alt (Alt+Tab, say) a moment before an ordinary R must
+                // not turn it into Alt+R. Alt+N arrives as "mods 4".
+                bool argCtrl = mods >= 0 && (mods & 2) != 0;
+                bool argAlt = mods >= 0 && (mods & 4) != 0;
+                bool argShift = mods >= 0 && (mods & 1) != 0;
+                // Ctrl+Shift+N: Sims 4 Access's needs key, read at once.
+                if (argCtrl && argShift && !argAlt && key == kVkN && !mTyping && !mIsModal)
+                {
+                    MarkHandled(args);
+                    mOtherKeyAt = DateTime.Now;
+                    Bootstrap.Say(Hub.Readout("needs"));
+                    return;
+                }
+                // Ctrl+Shift+Space: look mode on or off (a key the game leaves free).
+                if (key == kVkSpace && (argCtrl || Held(mCtrlAt)) && (argShift || Held(mShiftAt)) && !argAlt && !mTyping && !mIsModal)
+                {
+                    MarkHandled(args);
+                    mOtherKeyAt = DateTime.Now;
+                    if (!LookMode.Active && InBuildOrBuyMode()) Bootstrap.Say("Look mode is for live mode. The build cursor, Ctrl+Alt+B, does this in buy and build mode.");
+                    else LookMode.Toggle();
+                    return;
+                }
+                // Alt + a letter: Sims 4 Access Plus's keys.
+                if (argAlt && !argCtrl && !argShift && !ctrlHeld && !mTyping && AltKey(key))
+                {
+                    MarkHandled(args);
+                    mOtherKeyAt = DateTime.Now;
+                    return;
+                }
+                // Read before this key becomes "the last ordinary key".
+                mShiftOnlyForKey = ModifiersHeld(false, false, true);
+                if (ctrlAlt || mShiftOnlyForKey)
+                {
+                    Bootstrap.Log("modifiers for " + KeyName(key) + ": arg3 " + mods +
+                                  (ctrlAlt ? ", ctrl+alt" : "") + (mShiftOnlyForKey ? ", shift" : ""));
+                }
+                mOtherKeyAt = DateTime.Now;
+                if (toggle)
+                {
+                    MarkHandled(args);
+                    mScannerOff = !mScannerOff;
+                    Bootstrap.Log("scanner " + (mScannerOff ? "off" : "on"));
+                    Bootstrap.Say(mScannerOff ? "Scanner off. The game has the arrow keys. Ctrl+Space turns it back on." : "Scanner on.");
+                    if (!mScannerOff) mSurfaceHandle = 0u;   // read where we are
+                    return;
+                }
+                // Look mode owns the arrows, Space, Home, [ and ] while it is on,
+                // unless a menu or the game's pie menu is open over the world.
+                if (LookMode.Active && !mIsModal && mHub == null && mPie == null && mBuy == null && !mTyping)
+                {
+                    bool pieUp = false;
+                    try { pieUp = Sims3.UI.Hud.PieMenu.IsVisible; } catch { }
+                    if (InBuildOrBuyMode() || Who.Active() == null) LookMode.Stop();
+                    else if (!pieUp && LookMode.Key(key, (mods >= 0 && (mods & 1) != 0) || mShiftOnlyForKey))
+                    {
+                        MarkHandled(args);
+                        return;
+                    }
+                }
+                // The build cursor owns its keys while it is on.
+                if (CursorActive() && CursorKey(key, mods))
+                {
+                    MarkHandled(args);
+                    return;
+                }
+                // Tab in the trait picker: finish - accept these traits, close
+                // the picker, back to the Create-a-Sim steps (on step 3).
+                if (key == 9 && TraitPickerScreen.IsOpen())
+                {
+                    MarkHandled(args);
+                    Bootstrap.Log("trait picker: Tab accepts");
+                    Bootstrap.Say("Traits done.");
+                    PressDialogOk();
+                    return;
+                }
+                // Tab and Shift+Tab, as Sims 4 Access: in menus and dialogs the
+                // next and previous control; from the world (scanner on or
+                // off) into the game's own controls - speed, modes, panels,
+                // phone - and through them.
+                if (key == 9 && !mTyping)
+                {
+                    bool back = (mods >= 0 && (mods & 1) != 0) || mShiftOnlyForKey;
+                    MarkHandled(args);
+                    if (mHudBrowse) HudStep(back ? -1 : 1);
+                    else if (InModMenu() || mIsModal || (!mScanner && mItems.Count > 0)) Move(back ? -1 : 1);
+                    else if (mScanner) StartHudBrowse(back);
+                    return;
+                }
+                if (mHudBrowse && HudKey(key, args)) return;
+                // Numpad (Sims 4 Access's optional numpad, NumLock on) in menus
+                // and dialogs: 4 previous, 6 next, 5 activate, 8 read, decimal back.
+                if ((key == 100 || key == 101 || key == 102 || key == 104 || key == 110) &&
+                    (InModMenu() || mIsModal || (!mScanner && mItems.Count > 0)))
+                {
+                    MarkHandled(args);
+                    switch (key)
+                    {
+                        case 100: Move(-1); break;
+                        case 102: Move(1); break;
+                        case 101: Activate(); break;
+                        case 104: Bootstrap.Say(mItems.Count > 0 ? Current() : "Nothing here."); break;
+                        case 110: if (!MenuBack(false)) Bootstrap.Say("Nothing to go back to."); break;
+                    }
+                    return;
+                }
+                if (mScannerOff && mScanner && mPie == null && mBuy == null && !mIsModal &&
+                    (key == kVkUp || key == kVkDown || key == kVkLeft || key == kVkRight ||
+                     key == kVkHome || key == kVkEnd || key == kVkReturn || key == kVkSpace ||
+                     key == kVkBack || key == kVkPageUp || key == kVkPageDown))
+                {
+                    // Not handled: the game acts on it as normal. But say why
+                    // nothing is read, now and then - switched off by accident
+                    // the scanner just seemed broken.
+                    if ((key == kVkUp || key == kVkDown || key == kVkLeft || key == kVkRight) &&
+                        (DateTime.Now - mOffReminderAt).TotalSeconds > 20)
+                    {
+                        mOffReminderAt = DateTime.Now;
+                        Bootstrap.Say("Scanner is off. Ctrl+Space turns it on.");
+                    }
+                    return;
+                }
+
+                // Escape: back one level in the mod's own menus (Sims 4
+                // Access's catalog tree); anywhere else it is the game's key -
+                // dialogs close, buy mode ends - and the mod stays out of it.
+                if (key == kVkEscape)
+                {
+                    if (InModMenu() && MenuBack(true)) MarkHandled(args);
                     return;
                 }
 
@@ -884,10 +1573,9 @@ namespace Sims3Access
                 // play. If the list is empty when a navigation key arrives -
                 // whatever left it that way - rebuild it now rather than say
                 // "Nothing here" and wait for a screen change that may not come.
-                if (mItems.Count == 0 &&
+                if (mItems.Count == 0 && !mScannerOff &&
                     (key == kVkUp || key == kVkDown || key == kVkLeft || key == kVkRight ||
-                     key == kVkHome || key == kVkEnd || key == kVkReturn || key == kVkBack ||
-                     key == kVkEscape) &&
+                     key == kVkHome || key == kVkEnd || key == kVkReturn || key == kVkBack) &&
                     RecoverScanner())
                 {
                     MarkHandled(args);
@@ -897,7 +1585,7 @@ namespace Sims3Access
                 if (LiveKey(key, args)) return;
 
                 if (key == kVkUp || key == kVkDown || key == kVkHome ||
-                    key == kVkEnd || key == kVkReturn || key == kVkEscape ||
+                    key == kVkEnd || key == kVkReturn ||
                     key == kVkSpace || key == kVkF6 || key == kVkF7 ||
                     key == kVkF8 ||
                     key == kVkLeft || key == kVkRight || key == kVkBack)
@@ -922,6 +1610,39 @@ namespace Sims3Access
                     case kVkHome:
                     case kVkEnd:
                         if (mItems.Count == 0) break;
+                        if (InScannerProper() && !mScanInCategory)
+                        {
+                            // First or last category.
+                            List<string> cats = ScanGroups();
+                            string want = key == kVkHome ? cats[0] : cats[cats.Count - 1];
+                            for (int i = 0; i < mItems.Count; i++)
+                            {
+                                if ((mItems[i].Group ?? "") == want) { mIndex = i; break; }
+                            }
+                            Bootstrap.Say(ScanCategoryWords());
+                            break;
+                        }
+                        if (InScannerProper())
+                        {
+                            // First or last type (Objects), or first or last item.
+                            string g = mItems[mIndex].Group ?? "";
+                            if (mScanDepth == 1 && HasTypes(g))
+                            {
+                                List<string> types = TypesIn(g);
+                                mScanType = key == kVkHome ? types[0] : types[types.Count - 1];
+                                for (int i = 0; i < mItems.Count; i++)
+                                {
+                                    if ((mItems[i].Group ?? "") == g && mItems[i].Subgroup == mScanType) { mIndex = i; break; }
+                                }
+                            }
+                            else
+                            {
+                                List<int> at = ScanIndices();
+                                mIndex = key == kVkHome ? at[0] : at[at.Count - 1];
+                            }
+                            Bootstrap.Say(ScanSay());
+                            break;
+                        }
                         if (mScanner)
                         {
                             int first, last;
@@ -935,13 +1656,22 @@ namespace Sims3Access
                         Bootstrap.Say(Current());
                         break;
                     case kVkReturn:
-                        Activate();
+                        // In the scanner's category list, Enter goes into the
+                        // category; on an item it opens its interactions.
+                        if (InScannerProper() && mItems.Count > 0 &&
+                            (mScanDepth == 0 || (mScanDepth == 1 && HasTypes(mItems[mIndex].Group ?? ""))))
+                            ScannerEnterCategory();
+                        else Activate();
                         break;
                     case kVkSpace:
-                        // Space toggles, enter activates - the convention every
-                        // screen reader user already has in their fingers, and
-                        // it keeps a checkbox away from the dialog's Enter-means-
-                        // the-default-button mapping entirely.
+                        // In the scanner Space repeats speech (Sims 4 Access);
+                        // elsewhere it toggles, Enter activates - the convention
+                        // every screen reader user already has in their fingers.
+                        if (InScannerProper() && mItems.Count > 0)
+                        {
+                            Bootstrap.Say(ScanSay());
+                            break;
+                        }
                         Toggle();
                         break;
                     case kVkF7:
@@ -979,20 +1709,18 @@ namespace Sims3Access
                     case kVkBack:
                         GoBack();
                         break;
-                    case kVkEscape:
-                        if (mExpanded != null)
+                    case kVkPageUp:
+                    case kVkPageDown:
+                        // Sims 4 Access: jump to the previous or next subcategory.
+                        if (InScannerProper())
                         {
-                            string was = mExpandedName;
-                            Collapse();
-                            Bootstrap.Say((was ?? "List") + " closed.");
-                            break;
+                            MarkHandled(args);
+                            ScannerJump(key == kVkPageDown ? 1 : -1);
                         }
-                        // Re-read on demand. The surface is now tracked
-                        // automatically, but a panel can repopulate in place
-                        // without the window itself changing.
-                        mSurfaceHandle = 0u;
-                        Bootstrap.Say("Re-reading.");
                         break;
+                    // Escape is not handled here at all: it is the GAME's key
+                    // again (close panels, the options menu). Lists that change
+                    // in place refresh themselves (RefreshSoon) instead.
                 }
             }
             catch (Exception ex)
@@ -1151,7 +1879,7 @@ namespace Sims3Access
         {
             if (key != kVkP && key != kVkM && key != kVkI && key != kVkN && key != kVkK &&
                 key != kVkT && key != kVkH && key != kVkR && key != kVkJ && key != kVkB &&
-                key != kVkU)
+                key != kVkU && key != kVkL)
             {
                 return false;
             }
@@ -1165,9 +1893,20 @@ namespace Sims3Access
                 mLoggedMods++;
                 Bootstrap.Log("readout key " + key + " modifiers " + mods);
             }
-            if (mods < 0 || (mods & 7) != 1) return false;
+            // arg3 first; the press record when arg3 does not carry it (old
+            // logs show Shift+J arriving as "modifiers 0").
+            bool shiftOnly = (mods >= 0 && (mods & 7) == 1) || mShiftOnlyForKey;
+            if (!shiftOnly) return false;
 
             if (mIsModal && mItems.Count > 0) return false;
+            // Shift+L searches the catalogue from live mode AND from the game's
+            // buy mode (it is free in both per the trigger maps).
+            if (key == kVkL)
+            {
+                MarkHandled(args);
+                StartCatalogSearch();
+                return true;
+            }
             // Live mode only. Buy and Build use their own tools on these
             // letters (and Shift+M moves objects between slots there).
             try
@@ -1185,6 +1924,7 @@ namespace Sims3Access
             MarkHandled(args);
             switch (key)
             {
+                case kVkL: StartCatalogSearch(); break;
                 case kVkP: OpenPhone(); break;
                 case kVkB: OpenBuy(); break;
                 case kVkU: Bootstrap.Say(Notices.Recent()); break;
@@ -1241,12 +1981,27 @@ namespace Sims3Access
         {
             if (mItems.Count == 0)
             {
-                Bootstrap.Say("Nothing here.");
+                // Mostly heard in the gap after a loading screen, while the
+                // town finishes setting up and nothing is drawn yet.
+                Bootstrap.Say(mAwaitingWorld ? "Still setting up the town, please wait."
+                                             : "Nothing to read yet. If the game is loading, please wait.");
+                return;
+            }
+            if (mScanner && !mScanInCategory && InScannerProper())
+            {
+                // At the category list, Up and Down move between categories.
+                ScannerMoveCategory(delta);
+                return;
+            }
+            if (mScanner && InScannerProper())
+            {
+                // Inside a category: between its types (Objects), or its items,
+                // wrapping at the ends.
+                ScannerMoveInside(delta);
                 return;
             }
             if (mScanner)
             {
-                // Up and down stay inside the category, wrapping at its ends.
                 int first, last;
                 GroupBounds(mIndex, out first, out last);
                 mIndex += delta;
@@ -1258,6 +2013,9 @@ namespace Sims3Access
             mIndex += delta;
             if (mIndex < 0) mIndex = mItems.Count - 1;
             if (mIndex >= mItems.Count) mIndex = 0;
+            // Landing on a save selects it in the game, so Delete and Copy
+            // know which one is meant - and say so.
+            if (mItems[mIndex].Kind == "MainMenuSave") MainMenuScreen.Focus(mItems[mIndex], mItems);
             Bootstrap.Say(Current());
         }
 
@@ -1281,9 +2039,15 @@ namespace Sims3Access
             if (mItems.Count == 0) return;
             mRestoreGroup = mItems[mIndex].Group;
             mRestoreText = mItems[mIndex].Text;
+            mRestoreObj = mItems[mIndex].Obj;
             Rescan();
         }
 
+        /// <summary>
+        /// After a re-read, back on the same thing. By the object itself
+        /// first: the words carry the distance ("a step away", "further
+        /// off"), so matching on them lost the place whenever anyone moved.
+        /// </summary>
         private void RestoreScannerPlace()
         {
             if (mRestoreGroup == null) return;
@@ -1292,11 +2056,69 @@ namespace Sims3Access
             {
                 if ((mItems[i].Group ?? "") != mRestoreGroup) continue;
                 if (fallback < 0) fallback = i;
-                if (mItems[i].Text == mRestoreText) { fallback = i; break; }
+                if (mRestoreObj != null && ReferenceEquals(mItems[i].Obj, mRestoreObj)) { fallback = i; break; }
+                if (mRestoreObj == null && mItems[i].Text == mRestoreText) { fallback = i; break; }
             }
             if (fallback >= 0) mIndex = fallback;
             mRestoreGroup = null;
             mRestoreText = null;
+            mRestoreObj = null;
+        }
+
+        private object mRestoreObj;
+        private object mScanMemObj;
+        private string mScanMemGroup, mScanMemType;
+        private int mScanMemDepth;
+        private DateTime mScanMemAt = DateTime.MinValue;
+        private DateTime mLastScanRefresh = DateTime.MinValue;
+        private bool mQuietRescan;    // the scanner's own refresh: not logged
+
+        private ScanScreen mScanData;
+
+        /// <summary>
+        /// The scanner's lists again - Sims who came and went, things moved -
+        /// keeping the screen's own controls as they were and the cursor on
+        /// the same thing. No walk of the window tree.
+        /// </summary>
+        private void QuietScannerRefresh()
+        {
+            if (mItems.Count == 0) return;
+            DateTime began = DateTime.Now;
+            if (mScanData == null) mScanData = new ScanScreen();
+            List<Item> built;
+            try { built = mScanData.Build(); }
+            catch (Exception ex) { Bootstrap.Log("scanner refresh failed: " + ex.Message); return; }
+            if (built == null || built.Count == 0) return;
+            mRestoreGroup = mItems[mIndex].Group;
+            mRestoreText = mItems[mIndex].Text;
+            mRestoreObj = mItems[mIndex].Obj;
+            foreach (Item it in mItems) if (it.Group == "Game screen") built.Add(it);
+            mItems = built;
+            RestoreScannerPlace();
+            if (mIndex >= mItems.Count) mIndex = 0;
+            double ms = (DateTime.Now - began).TotalMilliseconds;
+            if (ms > 40) Bootstrap.Log("scanner refresh took " + (int)ms + " ms");
+        }
+
+        /// <summary>Back in the scanner after a dialog: the same category, type and item as before.</summary>
+        private void RestoreScanMemory()
+        {
+            if (mScanMemGroup == null || (DateTime.Now - mScanMemAt).TotalMinutes > 10) return;
+            int found = -1, first = -1;
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                if ((mItems[i].Group ?? "") != mScanMemGroup) continue;
+                if (first < 0) first = i;
+                object here = (object)mItems[i].Obj ?? mItems[i].Text;
+                if (mScanMemObj != null && (ReferenceEquals(here, mScanMemObj) || Equals(here, mScanMemObj))) { found = i; break; }
+            }
+            if (first < 0) { mScanMemGroup = null; return; }     // that category has gone
+            mIndex = found >= 0 ? found : first;
+            mScanDepth = found >= 0 ? mScanMemDepth : Math.Min(mScanMemDepth, 1);
+            mScanType = mScanMemType;
+            if (mScanDepth == 2 && mItems[mIndex].Subgroup != mScanType) mScanDepth = 1;
+            mSpokenGroup = mItems[mIndex].Group;
+            mScanMemGroup = null;
         }
 
         private bool mScanner;
@@ -1311,6 +2133,7 @@ namespace Sims3Access
             if (mItems.Count == 0) return "Nothing here.";
             if (mIndex < 0 || mIndex >= mItems.Count) mIndex = 0;
             Item item = mItems[mIndex];
+            if (mIsModal) SyncDialogSelection(item);
 
             // Say the section only when it changes. Prefixing every single
             // control with "Body Modifiers" is the kind of thing that makes a
@@ -1326,10 +2149,10 @@ namespace Sims3Access
             {
                 int first, last;
                 GroupBounds(mIndex, out first, out last);
-                return prefix + item.Spoken + ". " +
+                return prefix + Sentence(item.Spoken) + " " +
                        (mIndex - first + 1) + " of " + (last - first + 1) + ".";
             }
-            return prefix + item.Spoken + ". " +
+            return prefix + Sentence(item.Spoken) + " " +
                    (mIndex + 1) + " of " + mItems.Count + ".";
         }
 
@@ -1345,16 +2168,50 @@ namespace Sims3Access
                 ShopScreen.Adjust(item, direction);
                 return;
             }
-            if (mPie != null)
+            if (item.Kind == "CasVoice")
             {
-                Bootstrap.Say("Backspace goes back to the scanner.");
+                CasScreen.StepVoice(direction);
+                RefreshInPlace();
                 return;
             }
+            if (item.Kind == "CasPitch")
+            {
+                CasScreen.StepPitch(direction);
+                RefreshInPlace();
+                return;
+            }
+            // The mod's own menus (catalogue, accessibility menu, interaction
+            // menus, wish list, relationship box): Left goes back a level,
+            // Right opens what can be opened and repeats anything else.
+            if (InModMenu())
+            {
+                if (direction < 0) { if (!MenuBack(false)) Bootstrap.Say(Current()); }
+                else if (IsOpener(item)) Activate();
+                else Bootstrap.Say(Current());
+                return;
+            }
+            // The scanner: Right goes into a category (or repeats an item),
+            // Left goes back to the categories.
             if (mScanner && item.Slider == null)
             {
-                RefreshScanner();
-                mSpokenGroup = null;
-                JumpGroup(direction);
+                if (direction < 0) { ScannerBack(); return; }
+                if (mScanDepth == 0) { RefreshScanner(); ScannerEnterCategory(); }
+                else if (mScanDepth == 1 && HasTypes(item.Group ?? "")) ScannerEnterCategory();
+                else Bootstrap.Say(ScanSay());     // Right on an item repeats it
+                return;
+            }
+            // The trait picker: Remove sits to the right of each chosen trait.
+            if (item.Kind == "PickTrait" && direction > 0 && mIndex + 1 < mItems.Count &&
+                mItems[mIndex + 1].Kind == "PickTraitRemove" && ReferenceEquals(mItems[mIndex + 1].Trait, item.Trait))
+            {
+                mIndex++;
+                Bootstrap.Say(Current());
+                return;
+            }
+            if (item.Kind == "PickTraitRemove" && direction < 0 && mIndex > 0 && mItems[mIndex - 1].Kind == "PickTrait")
+            {
+                mIndex--;
+                Bootstrap.Say(Current());
                 return;
             }
             if (item.Slider == null)
@@ -1378,7 +2235,9 @@ namespace Sims3Access
                 if (now > hi) now = hi;
                 item.Slider.Value = now;
                 int pct = (span > 0) ? ((now - lo) * 100 / span) : 0;
-                Bootstrap.Say(pct + " percent");
+                string setting = null;
+                try { if (item.ValueText != null) setting = Words.Clean(item.ValueText.Caption); } catch { }
+                Bootstrap.Say(string.IsNullOrEmpty(setting) ? pct + " percent" : setting + ", " + pct + " percent");
                 Bootstrap.Log("slider " + item.Text + " -> " + now +
                               " (" + lo + ".." + hi + ")");
             }
@@ -1392,17 +2251,42 @@ namespace Sims3Access
         /// <summary>Re-read the current screen into the item list.</summary>
         private void Rescan()
         {
+            mRescanStart = DateTime.Now;
+            mCollectCut = false;
             mItems = new List<Item>();
             mGrid = null;
 
             // Read the UI first: a provider may need the screen text to know
             // whether it applies, and dialogs are always handled this way.
             if (mMenu != null) Collect(mMenu, 0, null);
+            FixSliderLabels();
+
+            // A "Don't Show this Message Again" box sits first in the tree, so
+            // the login prompt opened on it and the question itself was never
+            // heard. Read the message and the real choices first.
+            if (mIsModal)
+            {
+                List<Item> boxes = mItems.FindAll(IsDoNotShowAgain);
+                foreach (Item box in boxes) box.Kind = "Checkbox";
+                if (boxes.Count > 0 && boxes.Count < mItems.Count)
+                {
+                    mItems.RemoveAll(IsDoNotShowAgain);
+                    mItems.AddRange(boxes);
+                }
+            }
 
             // An open pie menu owns the list until the player backs out of it:
             // it is a deliberate choice they made, and outranks whatever the
             // screen providers would say.
             mScanner = false;
+            // The accessibility menu outranks everything but a dialog.
+            if (mHub != null && !mIsModal)
+            {
+                mItems = Hub.Items(mHub, mScannerOff);
+                mScreenName = "Accessibility menu";
+                if (mIndex >= mItems.Count) mIndex = 0;
+                return;
+            }
             if (mBuy != null && !mIsModal)
             {
                 List<Item> buying = Buy.Items(mBuy);
@@ -1426,11 +2310,24 @@ namespace Sims3Access
                 }
                 mPie = null;
             }
+            // The build cursor: nothing else is read while it is on, unless a
+            // menu the player opened over it (above) is showing.
+            if (CursorActive())
+            {
+                Item c = new Item();
+                c.Kind = "Info";
+                c.Text = "Build cursor on. Escape turns it off";
+                mItems = new List<Item>();
+                mItems.Add(c);
+                mIndex = 0;
+                mScreenName = "Build cursor";
+                return;
+            }
 
             // Providers normally stand aside for dialogs, which are read as
             // they are. The shop is the exception: read raw, its store and cart
             // are two tables of rows with no way to say "three of these".
-            if (!mIsModal || ShopScreen.IsOpen())
+            if (!mIsModal || ShopScreen.IsOpen() || TraitPickerScreen.IsOpen())
             {
                 List<Item> built;
                 IScreen screen = Screens.Build(out built);
@@ -1450,20 +2347,70 @@ namespace Sims3Access
                         // The shop rebuilds its tables itself; the raw rows would
                         // only repeat them without quantities.
                         if (screen is ShopScreen && ui.Kind == "TableRow") continue;
+                        // The save and town lists replace the main menu's
+                        // thumbnail grid, town drop-down and icon Play button.
+                        if (screen is MainMenuScreen && !MainMenuScreen.KeepAction(ui)) continue;
+                        // The trait list replaces the picker's two scrolling
+                        // grids, which only ever showed the rows in view.
+                        if (screen is TraitPickerScreen && ui.Grid != null) continue;
+                        // Game Setup: the family list replaces the picture
+                        // buttons, the map and the HUD behind them.
+                        if (screen is HouseholdChoiceScreen) continue;
+                        if (screen is SimBinScreen && ui.Grid != null) continue;
+                        // Create-a-Sim: only its own controls. The live-mode
+                        // HUD behind it leaked in ("Toggle Visibility", which
+                        // hides the interface, Lessons, Chatty, Store...).
+                        if (screen is CasScreen && !InsideCas(ui.Target ?? ui.Window)) continue;
+                        // The relationship choices replace the box's own radio
+                        // buttons, which only make sense with a mouse.
+                        if (screen is FamilyScreen && FamilyScreen.IsChoosing()) continue;
                         // In the scanner, whole sentences on screen are kept too:
                         // lesson prompts ("Would you like to learn more about
                         // Time Control?") are not dialogs, and their Yes and
                         // Never buttons mean nothing without the question.
                         bool sentence = scanner && ui.Text.Length > 40;
                         if (!ui.Clickable && !sentence) continue;
-                        ui.Group = scanner ? "Game screen" : "Actions";
+                        // Keep the screen's own section heading ("Body
+                        // Modifiers", "Skin Tone") where it has one: one flat
+                        // "Actions" list of 37 mixed controls had no shape.
+                        if (scanner) ui.Group = "Game screen";
+                        else if (screen is CasScreen && CasScreen.Picking)
+                        {
+                            // A sub-list is open: only its choices. Still read
+                            // each button, so the gender and age buttons are known.
+                            CasScreen.RawGroup(ui);
+                            continue;
+                        }
+                        else if (screen is CasScreen)
+                        {
+                            // Into the step it belongs to, or left out.
+                            string step = CasScreen.RawGroup(ui);
+                            if (step == null) continue;
+                            ui.Group = step;
+                        }
+                        else if (string.IsNullOrEmpty(ui.Group)) ui.Group = "Actions";
                         merged.Add(ui);
+                    }
+                    if (screen is CasScreen && !CasScreen.Picking) merged = CasScreen.Order(merged);
+                    if (screen is TraitPickerScreen)
+                    {
+                        // When the picker closes, Create-a-Sim reopens on step 3.
+                        mReturnToKind = "CasTraits";
+                        // The picker's Accept and Cancel are its finish step.
+                        foreach (Item ui in merged) if (ui.Group == "Actions") ui.Group = "Finish: Accept keeps these traits";
                     }
                     mItems = merged;
                     mScreenName = screen.Name;
+                    // Arriving in the scanner from another screen starts at its
+                    // category list, as Sims 4 Access does - unless it was only
+                    // covered by a dialog a moment ago: then back where it was.
+                    bool returning = scanner && !mWasScanner;
+                    if (scanner && !mScanner && !mWasScanner) mScanInCategory = false;
+                    mWasScanner = scanner;
                     mScanner = scanner;
                     if (scanner) RestoreScannerPlace();
-                    Bootstrap.Log("screen provider: " + screen.Name + ", " +
+                    if (returning) RestoreScanMemory();
+                    if (!mQuietRescan) Bootstrap.Log("screen provider: " + screen.Name + ", " +
                                   built.Count + " from data, " +
                                   (merged.Count - built.Count) + " actions kept");
                 }
@@ -1471,7 +2418,10 @@ namespace Sims3Access
 
             if (mIndex >= mItems.Count) mIndex = 0;
             if (mItems.Count == 0) return;
-            Bootstrap.Log("=== menu: " + mItems.Count + " items ===");
+            if (!mQuietRescan) Bootstrap.Log("=== menu: " + mItems.Count + " items === " + (mScreenName ?? (mIsModal ? "dialog" : "screen")) +
+                          (mMenu == null ? "" : " [" + mMenu.GetType().Name + " " + HandleOf(mMenu) + "]") +
+                          " read in " + (int)(DateTime.Now - mRescanStart).TotalMilliseconds + " ms");
+            mHeardFirstMenu = true;
             // The full item list only when asked for (F6). Written on every
             // re-read it was nine lines in ten of the log - megabytes a day that
             // the game never deletes.
@@ -1522,6 +2472,58 @@ namespace Sims3Access
             return null;
         }
 
+        /// <summary>
+        /// Arrows and thumbs of scrollbars and sliders: unnamed Buttons that
+        /// only nudge the control they belong to. A slider is read and moved
+        /// as one item with Left and Right, so its arrows are just noise
+        /// ("unlabelled button 4, 5" beside every Create-a-Sim slider).
+        /// </summary>
+        private static bool InsideScrollbar(WindowBase win)
+        {
+            WindowBase w = win;
+            for (int i = 0; i < 3 && w != null; i++)
+            {
+                try
+                {
+                    if (w is Scrollbar || w is Slider) return true;
+                    w = w.Parent;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        // Each unlabelled button's place in the tree, once per session: what
+        // it sits in says what it is, and that is what a label table needs.
+        private readonly List<string> mAncestryLogged = new List<string>();
+
+        private void LogAncestry(WindowBase win, string label)
+        {
+            if (mAncestryLogged.Count > 200) return;   // before the walk, not after
+            try
+            {
+                string chain = label;
+                WindowBase w = win;
+                for (int i = 0; i < 5 && w != null; i++)
+                {
+                    string cap = null;
+                    try { cap = Words.Clean(w.Caption); } catch { }
+                    chain += " < " + w.GetType().Name + "#" + w.ID +
+                             (string.IsNullOrEmpty(cap) || cap.Length > 30 ? "" : " '" + cap + "'");
+                    w = w.Parent;
+                }
+                if (mAncestryLogged.Contains(chain) || mAncestryLogged.Count > 200) return;
+                mAncestryLogged.Add(chain);
+                Bootstrap.Log("unlabelled: " + chain);
+            }
+            catch
+            {
+            }
+        }
+
         private void Collect(WindowBase win, int depth, WindowBase button)
         {
             Collect(win, depth, button, false, null);
@@ -1540,6 +2542,17 @@ namespace Sims3Access
             bool visible = true;
             try { visible = win.Visible; } catch { }
             if (!visible) return;
+
+            // The town map's lot markers: hundreds of icon windows, read from
+            // the game's data by the lot screens instead. Walking them froze
+            // the game for six seconds after a town loaded.
+            try { if (win.GetType().Name == "MapTagWin") return; } catch { }
+            // And never more than half a second on one screen, whatever it holds.
+            if ((DateTime.Now - mRescanStart).TotalMilliseconds > 500)
+            {
+                if (!mCollectCut) { mCollectCut = true; Bootstrap.Log("screen read cut short after 500 ms"); }
+                return;
+            }
 
             // A table is read by ROWS, never by cells, and its column headers
             // (sort buttons) are skipped - so nothing below it is walked.
@@ -1606,17 +2619,32 @@ namespace Sims3Access
             WindowBase self = button;
             bool isButton = false;
             try { isButton = win is Button; } catch { }
+            // A scrollbar's arrows and thumb are Buttons with no text. They read
+            // as "unlabelled button 2, 3, 4, 5" on every dialog with a long
+            // message, and the text they scroll is read whole anyway.
+            if (isButton && InsideScrollbar(win)) isButton = false;
             if (isButton)
             {
                 self = win;
                 uint id = 0;
                 try { id = win.ID; } catch { }
                 string label = Label(win, id);
+                if (label.StartsWith("unlabelled")) LogAncestry(win, label);
                 if (inGrid && label.StartsWith("unlabelled"))
                 {
                     mSwatch++;
                     label = (string.IsNullOrEmpty(heading) ? "Option" : heading)
                             + " " + mSwatch;
+                }
+                // A household portrait: switch to that Sim with the mod's own
+                // selection (the portrait reacts to a mouse-down, not a click).
+                bool goHome;
+                string portrait = SkewerName(win, out goHome);
+                Sims3.Gameplay.Actors.Sim portraitSim = null;
+                if (portrait != null)
+                {
+                    portraitSim = goHome ? null : SimNamed(portrait);
+                    label = goHome ? "Send " + portrait + " home" : portrait + ", household portrait. Enter switches to them";
                 }
                 if (!AlreadyHave(label, self))
                 {
@@ -1624,7 +2652,8 @@ namespace Sims3Access
                     b.Window = win;
                     b.Target = win;
                     b.Text = label;
-                    b.Kind = "Button";
+                    b.Kind = portraitSim != null ? "SelectSim" : "Button";
+                    b.Sim = portraitSim;
                     b.Id = id;
                     b.Group = heading;
                     if (inGrid) b.Grid = mGrid;
@@ -1636,6 +2665,24 @@ namespace Sims3Access
             try { kind = win.GetType().Name; } catch { }
             string text = null;
             try { text = win.Caption; } catch { }
+            // An empty edit box has no caption, so the rule below skipped it -
+            // and a fresh search box is exactly that. Every edit box is listed.
+            bool isEdit = false;
+            try { isEdit = win is TextEdit; } catch { }
+            if (isEdit && string.IsNullOrEmpty(Words.Clean(text)))
+            {
+                if (!AlreadyHave("Empty", win))
+                {
+                    Item e = new Item();
+                    e.Window = win;
+                    e.Target = win;
+                    e.Text = string.IsNullOrEmpty(heading) ? "Empty" : heading + ", empty";
+                    e.Kind = "TextEdit";
+                    e.Group = heading;
+                    mItems.Add(e);
+                }
+                text = null;
+            }
             if (!string.IsNullOrEmpty(text))
             {
                 text = Words.Clean(text);
@@ -2016,7 +3063,13 @@ namespace Sims3Access
                 }
                 Bootstrap.Log("CAS " + field + " set to " + value);
                 Bootstrap.Say(value + ", set.");
-                mSurfaceHandle = 0u;
+                // Re-read in place, cursor still on this field - not a new
+                // screen announced from the top.
+                Rescan();
+                for (int i = 0; i < mItems.Count; i++)
+                {
+                    if (mItems[i].Kind == "CasField" && mItems[i].CasField == field) { mIndex = i; break; }
+                }
             }
             catch (Exception ex)
             {
@@ -2075,18 +3128,87 @@ namespace Sims3Access
         /// always means "undo this step" is worth more than knowing which
         /// control happens to be the way out of each screen.
         /// </summary>
+        /// <summary>
+        /// Backspace, as in Sims 4 Access: in the scanner it goes back a level;
+        /// in menus it does NOT (Escape does) - so it never cancels a dialog
+        /// or presses "Cancel and Exit" by accident.
+        /// </summary>
         private void GoBack()
         {
             if (mTyping) { StopTyping(); return; }
+            if (InScannerProper()) { ScannerBack(); return; }
+        }
+
+        /// <summary>The live-mode scanner is what the keys are on (no menu over it).</summary>
+        private bool InScannerProper()
+        {
+            return mScanner && mHub == null && mBuy == null && mPie == null && !mIsModal;
+        }
+
+        /// <summary>A menu the mod owns is open (Escape and Left go back in it).</summary>
+        private bool InModMenu()
+        {
+            return mHub != null || mBuy != null || mPie != null || mExpanded != null ||
+                   FamilyScreen.IsChoosing() || CasScreen.Picking || MainMenuScreen.ChoosingOption ||
+                   HouseholdChoiceScreen.IsOpen();
+        }
+
+        /// <summary>
+        /// Escape (and Left) in the mod's menus: back one level, closing the
+        /// menu from its top level - Sims 4 Access's catalog tree and menus.
+        /// False when there is nothing of ours to go back in, so the key goes
+        /// to the game: at the top of the F2 catalogue Escape leaves buy mode,
+        /// and in dialogs it closes or cancels them, as the game always does.
+        /// </summary>
+        private bool MenuBack(bool fromEscape)
+        {
+            if (mHub != null)
+            {
+                if (mHub != Hub.Root)
+                {
+                    string up = Hub.Parent(mHub) ?? Hub.Root;
+                    mHub = up;
+                    ShowHub(up == Hub.Root ? mHubCursor : 0, true);
+                    return true;
+                }
+                mHub = null;
+                mSurfaceHandle = 0u;     // read what is underneath again
+                Bootstrap.Say("Accessibility menu closed.");
+                return true;
+            }
             if (mBuy != null)
             {
-                if (mBuy.Product != null) { mBuy.Product = null; ShowBuyLevel(mBuyCursor[2]); return; }
-                if (mBuy.Sub != 0) { mBuy.Sub = 0; ShowBuyLevel(mBuyCursor[1]); return; }
-                if (mBuy.Category != 0) { mBuy.Category = 0; ShowBuyLevel(mBuyCursor[0]); return; }
+                if (mBuy.Product != null) { mBuy.Product = null; ShowBuyLevel(mBuyCursor[2]); return true; }
+                // Search results: back to the catalogue's top level.
+                if (mBuy.Query != null) { mBuy.Query = null; mBuy.View = 0; ShowBuyLevel(mBuyCursor[3]); return true; }
+                if (mBuy.View == 2)
+                {
+                    if (mBuy.RoomSub != 0) { mBuy.RoomSub = 0; ShowBuyLevel(mBuyCursor[1]); return true; }
+                    if (mBuy.Room != 0) { mBuy.Room = 0; ShowBuyLevel(mBuyCursor[0]); return true; }
+                    mBuy.View = 0; ShowBuyLevel(mBuyCursor[3]); return true;
+                }
+                if (mBuy.Sub != 0) { mBuy.Sub = 0; ShowBuyLevel(mBuyCursor[1]); return true; }
+                if (mBuy.Category != 0) { mBuy.Category = 0; ShowBuyLevel(mBuyCursor[0]); return true; }
+                if (mBuy.View == 1) { mBuy.View = 0; ShowBuyLevel(mBuyCursor[3]); return true; }
+                if (mCursor != null)
+                {
+                    // Opened over the build cursor (Tab): back to it.
+                    mBuy = null;
+                    Bootstrap.Say("Build cursor. " + mCursor.Describe(false));
+                    return true;
+                }
+                if (InGameBuyMode())
+                {
+                    // Top of the F2 catalogue: Escape is the game's (it leaves
+                    // buy mode); Left just says where we are.
+                    if (fromEscape) return false;
+                    Bootstrap.Say("Top of the catalogue. Escape or F1 leaves buy mode.");
+                    return true;
+                }
                 mBuy = null;
                 mSurfaceHandle = 0u;
-                Bootstrap.Say("Left buy mode.");
-                return;
+                Bootstrap.Say("Catalogue closed.");
+                return true;
             }
             if (mPie != null)
             {
@@ -2102,44 +3224,307 @@ namespace Sims3Access
                 else
                 {
                     ClosePie();
-                    return;
+                    return true;
                 }
                 ShowPieLevel();
-                return;
+                return true;
             }
             if (mExpanded != null)
             {
                 string was = mExpandedName;
                 Collapse();
                 Bootstrap.Say((was ?? "List") + " closed.");
+                return true;
+            }
+            // The relationship choice box: close it, back to the pairs.
+            if (FamilyScreen.CloseBox())
+            {
+                mSurfaceHandle = 0u;
+                return true;
+            }
+            // Create-a-Sim's lifetime-wish list: back to the wish item.
+            if (CasScreen.CloseWishList())
+            {
+                ReturnToCasItem("CasWish");
+                return true;
+            }
+            // Game Setup: Escape stays here. The game's own Escape on this
+            // screen led into Edit Town, which is no way back out.
+            if (HouseholdChoiceScreen.IsOpen())
+            {
+                Bootstrap.Say("Choose a household to play, or Create a new household at the end of the list.");
+                return true;
+            }
+            // The main menu's options for a save: back to the saves.
+            if (MainMenuScreen.ChoosingOption)
+            {
+                CloseSaveOptions();
+                return true;
+            }
+            // Create-a-Sim's gender or age list: back to that item.
+            CasField choosing = CasScreen.Choosing;
+            if (CasScreen.CloseChoiceList())
+            {
+                ReturnToCasChoice(choosing);
+                return true;
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------ scanner
+        // Sims 4 Access's scanner: a list of categories first (Yourself, Sims,
+        // Objects ...); Right or Enter goes into one, Up and Down move through
+        // its items, Enter opens an item's interactions, Right on an item
+        // repeats it, Left or Backspace goes back to the categories, Space
+        // repeats what was said.
+        // Depth in the scanner: 0 the category list, 1 inside a category (its
+        // items - or, for Objects, its types), 2 inside an object type.
+        private int mScanDepth;
+        private string mScanType;     // the object type at depth 1 or 2
+        private bool mScanInCategory
+        {
+            get { return mScanDepth > 0; }
+            set { mScanDepth = value ? 1 : 0; }
+        }
+        private bool mWasScanner;     // the last screen read was the scanner
+
+        /// <summary>Does this category browse by type (Objects)?</summary>
+        private bool HasTypes(string group)
+        {
+            foreach (Item it in mItems)
+            {
+                if ((it.Group ?? "") == group && it.Subgroup != null) return true;
+            }
+            return false;
+        }
+
+        private List<string> TypesIn(string group)
+        {
+            List<string> types = new List<string>();
+            foreach (Item it in mItems)
+            {
+                if ((it.Group ?? "") != group || it.Subgroup == null) continue;
+                if (!types.Contains(it.Subgroup)) types.Add(it.Subgroup);
+            }
+            types.Sort(StringComparer.OrdinalIgnoreCase);
+            return types;
+        }
+
+        /// <summary>The items the cursor moves through at depth 1 (no types) or 2 (one type).</summary>
+        private List<int> ScanIndices()
+        {
+            List<int> found = new List<int>();
+            string g = mItems[mIndex].Group ?? "";
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                if ((mItems[i].Group ?? "") != g) continue;
+                if (mScanDepth == 2 && mItems[i].Subgroup != mScanType) continue;
+                found.Add(i);
+            }
+            return found;
+        }
+
+        private string TypeWords()
+        {
+            string g = mItems[mIndex].Group ?? "";
+            List<string> types = TypesIn(g);
+            // The scanner refreshes as things move; if the type in hand has
+            // gone, take the one the cursor's item has.
+            if (types.Count == 0) return ScanCategoryWords();
+            if (!types.Contains(mScanType)) mScanType = mItems[mIndex].Subgroup ?? types[0];
+            int n = 0;
+            foreach (Item it in mItems) if ((it.Group ?? "") == g && it.Subgroup == mScanType) n++;
+            return mScanType + ", " + n + (n == 1 ? " item" : " items") + ". " +
+                   (types.IndexOf(mScanType) + 1) + " of " + types.Count + " types.";
+        }
+
+        /// <summary>What the scanner should say for where its cursor is now.</summary>
+        private string ScanSay()
+        {
+            if (mItems.Count == 0) return "Nothing to scan.";
+            if (mScanDepth == 0) return ScanCategoryWords();
+            if (mScanDepth == 1 && HasTypes(mItems[mIndex].Group ?? "")) return TypeWords();
+            List<int> at = ScanIndices();
+            if (at.Count == 0) { mScanDepth = 1; return TypeWords(); }   // that type emptied
+            if (!at.Contains(mIndex)) mIndex = at[0];
+            int pos = at.IndexOf(mIndex);
+            string spoken = Sentence(mItems[mIndex].Spoken);
+            return spoken + " " + (pos + 1) + " of " + at.Count + ".";
+        }
+
+        /// <summary>Up and Down inside a category: between types, or between items.</summary>
+        private void ScannerMoveInside(int delta)
+        {
+            string g = mItems[mIndex].Group ?? "";
+            if (mScanDepth == 1 && HasTypes(g))
+            {
+                List<string> types = TypesIn(g);
+                int t = types.IndexOf(mScanType);
+                t = ((t + delta) % types.Count + types.Count) % types.Count;
+                mScanType = types[t];
+                for (int i = 0; i < mItems.Count; i++)
+                {
+                    if ((mItems[i].Group ?? "") == g && mItems[i].Subgroup == mScanType) { mIndex = i; break; }
+                }
+                Bootstrap.Say(TypeWords());
                 return;
             }
+            List<int> at = ScanIndices();
+            if (at.Count == 0) { mScanDepth = 1; Bootstrap.Say(TypeWords()); return; }
+            int p = at.IndexOf(mIndex);
+            if (p < 0) p = 0;
+            else p = ((p + delta) % at.Count + at.Count) % at.Count;
+            mIndex = at[p];
+            Bootstrap.Say(ScanSay());
+        }
 
-            // A dialog's Cancel is control id 3 in every dialog the game has.
+        private List<string> ScanGroups()
+        {
+            List<string> groups = new List<string>();
+            foreach (Item it in mItems)
+            {
+                string g = it.Group ?? "";
+                if (!groups.Contains(g)) groups.Add(g);
+            }
+            return groups;
+        }
+
+        private string ScanCategoryWords()
+        {
+            if (mItems.Count == 0) return "Nothing to scan.";
+            List<string> groups = ScanGroups();
+            string g = mItems[mIndex].Group ?? "";
+            int first, last;
+            GroupBounds(mIndex, out first, out last);
+            int n = last - first + 1;
+            // A category whose only entry says it is empty ("No other Sims nearby").
+            bool empty = n == 1 && mItems[first].Kind == "Info";
+            return g + (empty ? ", empty" : ", " + n + (n == 1 ? " item" : " items")) +
+                   ". " + (groups.IndexOf(g) + 1) + " of " + groups.Count + " categories.";
+        }
+
+        private void ScannerMoveCategory(int delta)
+        {
+            List<string> groups = ScanGroups();
+            if (groups.Count == 0) { Bootstrap.Say("Nothing to scan."); return; }
+            int at = groups.IndexOf(mItems[mIndex].Group ?? "");
+            at = ((at + delta) % groups.Count + groups.Count) % groups.Count;
             for (int i = 0; i < mItems.Count; i++)
             {
-                if (mIsModal && mItems[i].Id == kCancelButtonId)
-                {
-                    mIndex = i;
-                    Activate();
-                    return;
-                }
+                if ((mItems[i].Group ?? "") == groups[at]) { mIndex = i; break; }
             }
-            // Otherwise the usual words for a way out.
-            for (int i = 0; i < mItems.Count; i++)
+            mSpokenGroup = mItems[mIndex].Group;
+            Bootstrap.Say(ScanCategoryWords());
+        }
+
+        /// <summary>Right or Enter: one level deeper (category, then type for Objects).</summary>
+        private void ScannerEnterCategory()
+        {
+            string g = mItems[mIndex].Group ?? "";
+            mSpokenGroup = g;
+            if (mScanDepth == 0)
             {
-                if (!mItems[i].Clickable) continue;
-                string t = (mItems[i].Text ?? "").ToLower();
-                if (t == "cancel" || t == "close" || t == "back" ||
-                    t.StartsWith("cancel and"))
+                mScanDepth = 1;
+                if (HasTypes(g))
                 {
-                    mIndex = i;
-                    Bootstrap.Say(mItems[i].Text + ".");
-                    Activate();
+                    List<string> kinds = TypesIn(g);
+                    object lastType;
+                    mScanType = mScanPlace.TryGetValue(g + "/types", out lastType) && kinds.Contains(lastType as string)
+                        ? (string)lastType : kinds[0];
+                    for (int i = 0; i < mItems.Count; i++)
+                    {
+                        if ((mItems[i].Group ?? "") == g && mItems[i].Subgroup == mScanType) { mIndex = i; break; }
+                    }
+                    Bootstrap.Say(TypeWords());
                     return;
                 }
+                int first, last;
+                GroupBounds(mIndex, out first, out last);
+                mIndex = first;
+                RestoreScanPlace();
+                Bootstrap.Say(ScanSay());
+                return;
             }
-            Bootstrap.Say("No way back from here.");
+            if (mScanDepth == 1 && HasTypes(g))
+            {
+                mScanDepth = 2;
+                mIndex = ScanIndices()[0];
+                RestoreScanPlace();
+                Bootstrap.Say(ScanSay());
+            }
+        }
+
+        /// <summary>Left or Backspace: one level up.</summary>
+        private void ScannerBack()
+        {
+            if (mScanDepth == 0)
+            {
+                Bootstrap.Say("Categories. " + ScanCategoryWords());
+                return;
+            }
+            RememberScanPlace();
+            if (mScanDepth == 2)
+            {
+                mScanDepth = 1;
+                Bootstrap.Say(TypeWords());
+                return;
+            }
+            mScanDepth = 0;
+            Bootstrap.Say(ScanCategoryWords());
+        }
+
+        // Your place in each group, kept for when you come back (Sims 4 Access).
+        private readonly Dictionary<string, object> mScanPlace = new Dictionary<string, object>();
+
+        private string ScanPlaceKey()
+        {
+            string g = mItems[mIndex].Group ?? "";
+            return mScanDepth == 2 ? g + "/" + mScanType : g;
+        }
+
+        private void RememberScanPlace()
+        {
+            if (mItems.Count == 0 || mScanDepth == 0) return;
+            if (mScanDepth == 1 && HasTypes(mItems[mIndex].Group ?? "")) { mScanPlace[(mItems[mIndex].Group ?? "") + "/types"] = mScanType; return; }
+            object here = (object)mItems[mIndex].Obj ?? mItems[mIndex].Text;
+            if (here != null) mScanPlace[ScanPlaceKey()] = here;
+        }
+
+        /// <summary>After entering a group: back to where the player was in it last, if that is still there.</summary>
+        private void RestoreScanPlace()
+        {
+            object was;
+            if (!mScanPlace.TryGetValue(ScanPlaceKey(), out was) || was == null) return;
+            foreach (int i in ScanIndices())
+            {
+                Item it = mItems[i];
+                if ((it.Obj != null && ReferenceEquals(it.Obj, was)) || (it.Obj == null && it.Text == was as string)) { mIndex = i; return; }
+            }
+        }
+
+        /// <summary>Page Up / Page Down: the previous or next subcategory (type, or category).</summary>
+        private void ScannerJump(int delta)
+        {
+            if (mItems.Count == 0) { Bootstrap.Say("Nothing to scan."); return; }
+            string g = mItems[mIndex].Group ?? "";
+            if (mScanDepth >= 1 && HasTypes(g))
+            {
+                int depth = mScanDepth;
+                mScanDepth = 1;
+                ScannerMoveInside(delta);              // says the type
+                if (depth == 2)
+                {
+                    mScanDepth = 2;
+                    List<int> at = ScanIndices();
+                    if (at.Count > 0) mIndex = at[0];
+                }
+                return;
+            }
+            bool inside = mScanDepth >= 1;
+            RememberScanPlace();
+            mScanDepth = 0;
+            ScannerMoveCategory(delta);
+            if (inside) ScannerEnterCategory();
         }
 
         /// <summary>
@@ -2224,14 +3609,812 @@ namespace Sims3Access
             mIndex = Math.Min(at, mItems.Count - 1);
         }
 
-        /// <summary>Open buy mode at the category list.</summary>
+        // ------------------------------------------------- catalogue search
+        // Shift+L. The words are typed into the game's own text box
+        // (StringInputDialog) rather than caught key by key: in live mode
+        // plain letters are game keys (C takes a photo, V starts recording, L
+        // flips day and night), and a modal dialog keeps them from firing.
+        private bool mSearchAuto;        // start typing when the box appears
+        private bool mSearchTyping;      // Enter in the box searches
+        private static string sSearchQuery;
+        private static bool sSearchDone;
+
+        private void StartCatalogSearch()
+        {
+            if (sSearchDone || mSearchAuto) return;
+            mPie = null;
+            mSearchAuto = true;
+            Bootstrap.Log("catalogue search opened");
+            Bootstrap.Say("Catalogue search.");
+            Simulator.AddObject(new Sims3.UI.OneShotFunctionTask(SearchDialogTask));
+        }
+
+        private static void SearchDialogTask()
+        {
+            string text = null;
+            try
+            {
+                text = StringInputDialog.Show("Search the catalogue",
+                    "Type part of an item's name, then press Enter.", "",
+                    StringInputDialog.Validation.None);
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("search dialog failed: " + ex.Message);
+            }
+            sSearchQuery = text;
+            sSearchDone = true;
+        }
+
+        /// <summary>Run the typed search once its box has closed (called every frame).</summary>
+        private void FinishCatalogSearch()
+        {
+            if (!sSearchDone) return;
+            sSearchDone = false;
+            mSearchAuto = false;
+            mSearchTyping = false;
+            string q = sSearchQuery == null ? "" : sSearchQuery.Trim();
+            sSearchQuery = null;
+            bool hadCatalogue = mBuy != null;
+            if (q.Length == 0 || q == "Click Here to Edit")
+            {
+                Bootstrap.Say("Search cancelled.");
+                if (hadCatalogue) ShowBuyLevel(mIndex);   // still in the catalogue
+                else mSurfaceHandle = 0u;
+                return;
+            }
+            mPie = null;
+            if (!hadCatalogue)
+            {
+                mBuy = new BuyState();
+                mBuyCursor = new int[4];
+            }
+            mBuy.Product = null;
+            mBuy.Query = q;
+            mItems = Buy.Items(mBuy);
+            if (mItems.Count == 0)
+            {
+                Bootstrap.Say("Nothing in the catalogue matches " + q + ".");
+                if (hadCatalogue)
+                {
+                    mBuy.Query = null;
+                    mBuy.View = 0;
+                    ShowBuyLevel(mBuyCursor[3]);
+                }
+                else
+                {
+                    mBuy = null;
+                    mSurfaceHandle = 0u;
+                }
+                return;
+            }
+            mScanner = false;
+            mSpokenGroup = null;
+            mIndex = 0;
+            Bootstrap.Say(mItems.Count + (mItems.Count == 1 ? " result" : " results") + " for " + q +
+                          ". Enter chooses where to put it, Space describes it, Escape goes back. " + Current());
+        }
+
+        /// <summary>The search box is up: go straight into typing in it.</summary>
+        private bool StartSearchTyping()
+        {
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                if (mItems[i].Kind != "TextEdit") continue;
+                mIndex = i;
+                mSearchAuto = false;
+                StartTyping(mItems[i]);
+                if (!mTyping) return false;
+                mSearchTyping = true;
+                Bootstrap.Say("Type now; each letter is spoken. Enter finishes, Escape stops typing.");
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Press the open dialog's OK, whatever its id.</summary>
+        private void PressDialogOk()
+        {
+            ModalDialog dialog = DialogFor(mMenu);
+            uint ok = dialog == null ? 1u : dialog.OkayID;
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                Button b = mItems[i].Target as Button;
+                if (b == null) continue;
+                string t = (mItems[i].Text ?? "").ToLower();
+                bool isOk = false;
+                try { isOk = b.ID == ok; } catch { }
+                if (isOk || t == "ok" || t == "accept" || t == "done")
+                {
+                    mIndex = i;
+                    Activate();
+                    return;
+                }
+            }
+            Bootstrap.Say("Now press Accept.");
+        }
+
+        /// <summary>
+        /// Sims 4 Access's Ctrl+Alt shortcuts, mapped to their Sims 3
+        /// equivalents. True if the key was one of them. (Needs are Ctrl+Alt+N
+        /// here, not Sims 4 Access's Ctrl+Shift+N: Sims 3 binds that to a
+        /// debug window.)
+        /// </summary>
+        private bool CtrlAltKey(int key)
+        {
+            if (mIsModal && key != kVkH) return false;
+            switch (key)
+            {
+                case kVkH:
+                    Bootstrap.Log("Ctrl+Alt+H");
+                    if (mIsModal)
+                    {
+                        // In a dialog Sims 4 Access reads help; the menu cannot
+                        // open over a dialog anyway.
+                        string about = mItems.Count > 0 ? Sentence(mItems[0].Spoken) + " " : "";
+                        Bootstrap.Say("Dialog, " + mItems.Count + " items. " + about +
+                                      "Up and Down or Tab move, Enter chooses, Space ticks a box, Escape closes it.");
+                        return true;
+                    }
+                    OpenHub();
+                    return true;
+                case 69 /* E */: Bootstrap.Say(Hub.Readout("mood")); return true;
+                case 67 /* C */: Bootstrap.Say(Hub.Readout("info")); return true;
+                case kVkN: OpenHubAt(Hub.PanelLevel + "needs"); return true;      // the Needs panel; Ctrl+Shift+N reads them at once
+                case 77 /* M */: OpenHubAt(Hub.PanelLevel + "mood"); return true;   // Sims 4's milestones key: here mood and moodlets
+                case 71 /* G */: Bootstrap.Say(Hub.Readout("wishes")); return true;
+                case kVkK: Bootstrap.Say(Hub.Readout("skills")); return true;
+                case 81 /* Q */: OpenHubAt(Hub.QueueLevel); return true;
+                case kVkP: mHub = null; OpenPhone(); return true;
+                case 79 /* O */: mHub = null; OpenBuy(); return true;
+                case 73 /* I */: mHub = null; StartCatalogSearch(); return true;
+                case kVkR: Bootstrap.Say(mItems.Count > 0 ? Current() : "Nothing here."); return true;
+                case 83 /* S */:
+                    if (mScanner)
+                    {
+                        RefreshScanner();
+                        Bootstrap.Say("Scanner refreshed. " + ScanSay());
+                    }
+                    else Bootstrap.Say("The scanner is not open.");
+                    return true;
+                case 87 /* W */: Bootstrap.Say(WhereAmI()); return true;
+                case 66 /* B */:
+                    // On and in charge: off. Off, or under a menu: (re)start it
+                    // with the object picked last.
+                    if (CursorActive()) StopCursor();
+                    else StartCursor(Buy.Chosen);
+                    return true;
+                case 90 /* Z */: Buy.UndoLast(); return true;
+                case 188 /* comma */:
+                case 190 /* period */:
+                    Bootstrap.Say(ScanScreen.StepRange(key == 190 ? 1 : -1));
+                    if (mScanner) RefreshScanner();
+                    return true;
+                case 74 /* J */: StartRoomLabel(); return true;
+                case 88 /* X */:
+                    if (mCursor != null) mCursor.Sell();
+                    else Bootstrap.Say("Turn on the build cursor with Ctrl+Alt+B, then go to the object.");
+                    return true;
+                case 219 /* [ */: BuildCursor.TurnLastPlaced(-1); return true;
+                case 221 /* ] */: BuildCursor.TurnLastPlaced(1); return true;
+                case 84 /* T */:
+                    // Sims 4 Access's lot grid: the cursor, reading only - the
+                    // one form of it allowed in live mode.
+                    if (CursorActive()) StopCursor();
+                    else
+                    {
+                        mStartingGrid = true;
+                        try { StartCursor(null); } finally { mStartingGrid = false; }
+                    }
+                    return true;
+                case 76 /* L */:
+                    mQuietKeys = !mQuietKeys;
+                    Bootstrap.Log("key logging " + (mQuietKeys ? "off" : "on"));
+                    Bootstrap.Say(mQuietKeys ? "Key logging off. Everything else is still logged." : "Key logging on.");
+                    return true;
+                case kVkUp: case kVkDown: case kVkLeft: case kVkRight:
+                case kVkReturn: case kVkPageUp: case kVkPageDown: case kVkBack:
+                    // Ctrl+Alt with the scanner keys: the cursor if it is on,
+                    // else the scanner even while it is switched off.
+                    if (CursorActive()) return CursorKey(key, 0);
+                    if (!mScanner || !InScannerProper()) return false;
+                    switch (key)
+                    {
+                        case kVkUp: Move(-1); break;
+                        case kVkDown: Move(1); break;
+                        case kVkLeft: case kVkBack: ScannerBack(); break;
+                        case kVkRight: Adjust(1); break;
+                        case kVkPageUp: ScannerJump(-1); break;
+                        case kVkPageDown: ScannerJump(1); break;
+                        case kVkReturn:
+                            if (mItems.Count > 0 && (mScanDepth == 0 || (mScanDepth == 1 && HasTypes(mItems[mIndex].Group ?? ""))))
+                                ScannerEnterCategory();
+                            else Activate();
+                            break;
+                    }
+                    return true;
+            }
+            // Ctrl+Alt+1 to 8: switch to that household Sim.
+            if (key >= 49 && key <= 56)
+            {
+                SwitchToHouseholdSim(key - 49);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Straight to a level of the accessibility menu (a panel, the queue...).</summary>
+        private void OpenHubAt(string level)
+        {
+            if (mIsModal) { Bootstrap.Say("Close the dialog first."); return; }
+            if (Who.Active() == null && level != Hub.Root) { Bootstrap.Say("No Sim is being played right now."); return; }
+            mPie = null;
+            mHub = level;
+            mHubCursor = 0;
+            Bootstrap.Log("accessibility menu opened at " + level);
+            ShowHub(0, true);
+        }
+
+        /// <summary>
+        /// Sims 4 Access Plus's Alt keys (TS4 Access Plus, merged into Sims 4
+        /// Access): Alt+A its menu, Alt+N needs lowest first, Alt+T time,
+        /// money and bills, Alt+Q the queue, Alt+R rooms and what is in them,
+        /// Alt+W which room and floor, Alt+L the last notifications, Alt+B the
+        /// build helper. True if the key was one of them.
+        /// </summary>
+        private bool AltKey(int key)
+        {
+            if (mIsModal) return false;
+            switch (key)
+            {
+                case 65 /* A */: OpenHub(); return true;
+                case kVkN: Bootstrap.Say(Hub.Readout("needs")); return true;
+                case kVkT: Bootstrap.Say(Hub.Readout("info")); return true;
+                case 81 /* Q */: OpenHubAt(Hub.QueueLevel); return true;
+                case kVkR: OpenHubAt(Hub.RoomsLevel); return true;
+                case 87 /* W */: Bootstrap.Say(WhereAmI()); return true;
+                case kVkL: OpenHubAt(Hub.NoticesLevel); return true;
+                case kVkB: OpenHubAt(Hub.BuildLevel); return true;
+            }
+            // Any other letter or number: the Ctrl+Alt key of the same letter
+            // (Alt+O the catalogue, Alt+G wishes, Alt+E mood...). Logs showed
+            // these pressed with Alt alone and doing nothing.
+            if ((key >= 65 && key <= 90) || (key >= 48 && key <= 57)) return CtrlAltKey(key);
+            return false;
+        }
+
+        private void SwitchToHouseholdSim(int index)
+        {
+            Sims3.Gameplay.Actors.Sim active = Who.Active();
+            List<Sims3.Gameplay.Actors.Sim> sims = null;
+            try { sims = active == null ? null : active.Household.AllActors; } catch { }
+            if (sims == null || index >= sims.Count)
+            {
+                Bootstrap.Say("No household Sim " + (index + 1) + ".");
+                return;
+            }
+            Sims3.Gameplay.Actors.Sim s = sims[index];
+            if (ReferenceEquals(s, active))
+            {
+                Bootstrap.Say("Already playing " + Words.Clean(s.FullName) + ".");
+                return;
+            }
+            mHub = null;
+            Who.Select(s);
+            mSurfaceHandle = 0u;
+        }
+
+        /// <summary>Ctrl+Alt+W: where the played Sim is - lot, address, and the room's contents.</summary>
+        private static string WhereAmI()
+        {
+            Sims3.Gameplay.Actors.Sim sim = Who.Active();
+            if (sim == null) return "No Sim is being played right now.";
+            try
+            {
+                Lot lot = sim.LotCurrent;
+                string name = Words.Clean(sim.FirstName);
+                if (lot == null || lot.IsWorldLot) return name + " is out in the town, not on a lot.";
+                string lotName = Words.Clean(lot.Name), address = Words.Clean(lot.Address);
+                string where = string.IsNullOrEmpty(lotName) ? address :
+                               string.IsNullOrEmpty(address) || address == lotName ? lotName : lotName + ", " + address;
+                bool home = false;
+                try { home = sim.LotHome != null && sim.LotHome.LotId == lot.LotId; } catch { }
+                int room = 0;
+                try { room = sim.RoomId; } catch { }
+                // Which room and which floor (Sims 4 Access Plus's Alt+W).
+                int level = 0;
+                try
+                {
+                    Sims3.SimIFace.LotLocation l = Sims3.SimIFace.LotLocation.Invalid;
+                    Sims3.SimIFace.World.GetLotLocation(sim.Position, ref l);
+                    level = l.mLevel;
+                }
+                catch
+                {
+                }
+                string inside = room == 0 ? "outside" : "in the " + Buy.DescribeRoom(lot, room).ToLower() + ", " + Buy.FloorName(lot, level).ToLower() + ",";
+                return name + " is " + inside + " at " + (home ? "home, " : "") + where + ".";
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("where am I failed: " + ex.Message);
+                return "Could not tell where your Sim is.";
+            }
+        }
+
+        // ------------------------------------------------- the build cursor
+        private BuildCursor mCursor;
+
+        private void StartCursor(Sims3.SimIFace.BuildBuy.BuildBuyProduct product)
+        {
+            StartCursor(product, null, null);
+        }
+
+        private void StartCursor(Sims3.SimIFace.BuildBuy.BuildBuyProduct product,
+            Sims3.SimIFace.BuildBuy.BuildBuyProduct wallItem, Sims3.SimIFace.BuildBuy.BuildBuyPreset floor)
+        {
+            // Placing, building and selling happen in buy and build mode only,
+            // as in Sims 4 Access. Live mode has the read-only lot grid.
+            if (!mStartingGrid && !InBuildOrBuyMode())
+            {
+                Bootstrap.Say("The build cursor works in buy and build mode. Press F2 for buy mode or F3 for build mode first. " +
+                              "Ctrl+Alt+T explores the lot in live mode.");
+                return;
+            }
+            if (mCursor != null) mCursor.Stop();
+            mCursor = BuildCursor.Start(product);
+            if (mCursor == null) return;
+            mCursorGrid = mStartingGrid;
+            mCursor.WallItem = wallItem;
+            mCursor.FloorPreset = floor;
+            if (mCursorGrid)
+            {
+                mHub = null; mPie = null; mBuy = null;
+                Bootstrap.Log("lot grid on");
+                Bootstrap.Say("Lot grid on. It only reads the lot. Arrows move, Page Up and Down change floor, Space reads the tile, " +
+                              "1 to 6 read details, Escape turns it off. " + mCursor.Describe(true));
+                return;
+            }
+            // The cursor takes over from whatever menu started it; menus
+            // opened over it later (hub, catalogue, pie) take the keys back
+            // until they close.
+            mHub = null;
+            mPie = null;
+            mBuy = null;
+            Bootstrap.Log("build cursor on" + (product == null ? "" : ": " + Words.Clean(product.CatalogName)));
+            Bootstrap.Say(mCursor.Intro());
+        }
+
+        private Sims3.Gameplay.Core.Lot CursorOrHomeLot()
+        {
+            if (mCursor != null) return mCursor.Lot;
+            Sims3.Gameplay.Core.Lot lot = null;
+            try { lot = Sims3.Gameplay.Core.LotManager.ActiveLot; } catch { }
+            if (lot == null || lot.IsWorldLot)
+            {
+                try { Sims3.Gameplay.Actors.Sim s = Who.Active(); lot = s == null ? null : s.LotHome; } catch { }
+            }
+            return lot;
+        }
+
+        // ------------------------------------------- room labels (Ctrl+Alt+J)
+        private static string sLabelText;
+        private static bool sLabelDone;
+        private Sims3.Gameplay.Core.Lot mLabelLot;
+        private int mLabelRoom;
+
+        private void StartRoomLabel()
+        {
+            if (mCursor == null) { Bootstrap.Say("Turn on the build cursor with Ctrl+Alt+B and go into the room first."); return; }
+            int room = mCursor.CurrentRoom;
+            if (room <= 0) { Bootstrap.Say("This tile is outside. Go into a room first."); return; }
+            mLabelLot = mCursor.Lot;
+            mLabelRoom = room;
+            string now = Buy.RoomLabel(mLabelLot, room) ?? "";
+            mSearchAuto = true;      // go straight into typing in the box
+            Bootstrap.Say("Name this room.");
+            Simulator.AddObject(new Sims3.UI.OneShotFunctionTask(delegate
+            {
+                string text = null;
+                try
+                {
+                    text = StringInputDialog.Show("Name this room",
+                        "For example kitchen or bedroom. Leave it empty to remove the name.", now,
+                        StringInputDialog.Validation.None);
+                }
+                catch (Exception ex)
+                {
+                    Bootstrap.Log("room label dialog failed: " + ex.Message);
+                }
+                sLabelText = text;
+                sLabelDone = true;
+            }));
+        }
+
+        /// <summary>Called every frame: store the room name once its box has closed.</summary>
+        private void FinishRoomLabel()
+        {
+            if (!sLabelDone) return;
+            sLabelDone = false;
+            mSearchAuto = false;
+            mSearchTyping = false;
+            string t = sLabelText == null ? null : sLabelText.Trim();
+            sLabelText = null;
+            if (t == null) { Bootstrap.Say("Room name unchanged."); return; }
+            if (t == "Click Here to Edit") t = "";
+            Buy.SetRoomLabel(mLabelLot, mLabelRoom, t);
+            Bootstrap.Log("room " + mLabelRoom + " labelled '" + t + "'");
+            Bootstrap.Say(t.Length == 0 ? "Room name removed." : "Room named " + t + ". Only for this session.");
+            mSurfaceHandle = 0u;
+        }
+
+        // ------------------------------------- Tab through the game's controls
+        private bool mHudBrowse;
+        private List<Item> mHudItems = new List<Item>();
+        private int mHudAt;
+
+        private void StartHudBrowse(bool fromEnd)
+        {
+            mHudItems = new List<Item>();
+            foreach (Item it in mItems)
+            {
+                if (it.Group == "Game screen" && it.Clickable && !string.IsNullOrEmpty(it.Text)) mHudItems.Add(it);
+            }
+            if (mHudItems.Count == 0) { Bootstrap.Say("No game controls to move through here."); return; }
+            mHudBrowse = true;
+            mHudAt = fromEnd ? mHudItems.Count - 1 : 0;
+            Bootstrap.Log("game controls: " + mHudItems.Count);
+            Bootstrap.Say("Game controls, " + mHudItems.Count + ". Tab and Shift+Tab or Up and Down move, Enter uses one, Escape goes back. " + HudWords());
+        }
+
+        private string HudWords()
+        {
+            Item it = mHudItems[mHudAt];
+            return Sentence(it.Spoken) + " " + (mHudAt + 1) + " of " + mHudItems.Count + ".";
+        }
+
+        private void HudStep(int delta)
+        {
+            if (mHudItems.Count == 0) { EndHudBrowse(); return; }
+            mHudAt = ((mHudAt + delta) % mHudItems.Count + mHudItems.Count) % mHudItems.Count;
+            Bootstrap.Say(HudWords());
+        }
+
+        private void EndHudBrowse()
+        {
+            mHudBrowse = false;
+            mHudItems = new List<Item>();
+            Bootstrap.Say(mScannerOff ? "Back to the game." : "Scanner. " + ScanSay());
+        }
+
+        /// <summary>Keys while moving through the game's controls. True if used.</summary>
+        private bool HudKey(int key, UIEventArgs args)
+        {
+            switch (key)
+            {
+                case kVkUp: MarkHandled(args); HudStep(-1); return true;
+                case kVkDown: MarkHandled(args); HudStep(1); return true;
+                case kVkHome: MarkHandled(args); mHudAt = 0; Bootstrap.Say(HudWords()); return true;
+                case kVkEnd: MarkHandled(args); mHudAt = mHudItems.Count - 1; Bootstrap.Say(HudWords()); return true;
+                case kVkEscape: case kVkBack: case kVkLeft:
+                    MarkHandled(args); EndHudBrowse(); return true;
+                case kVkReturn: case kVkSpace:
+                    {
+                        MarkHandled(args);
+                        Item chosen = mHudItems[mHudAt];
+                        mHudBrowse = false;
+                        mHudItems = new List<Item>();
+                        // Use it the way the list would: find it in the current
+                        // list (a refresh makes new items for the same buttons).
+                        int at = -1;
+                        for (int i = 0; i < mItems.Count; i++)
+                        {
+                            if (ReferenceEquals(mItems[i], chosen) || (chosen.Target != null && ReferenceEquals(mItems[i].Target, chosen.Target))) { at = i; break; }
+                        }
+                        if (at < 0) { mItems.Add(chosen); at = mItems.Count - 1; }
+                        mIndex = at;
+                        Activate();
+                        return true;
+                    }
+            }
+            // Any other key: back to the world with it.
+            mHudBrowse = false;
+            mHudItems = new List<Item>();
+            return false;
+        }
+
+        private bool mStartingGrid;   // StartCursor called for the live-mode lot grid
+        private bool mCursorGrid;     // the cursor is the read-only lot grid
+        private DateTime mOutOfBuildSince = DateTime.MaxValue;
+
+        private static bool InBuildOrBuyMode()
+        {
+            if (InGameBuyMode() || BuildTools.InBuildMode()) return true;
+            try { return Responder.Instance.InBuildMode; } catch { return false; }
+        }
+
+        /// <summary>
+        /// Every frame: back in live mode (from build mode too, not just buy),
+        /// the build cursor turns off. A second's grace covers the step
+        /// between buy and build mode, when the game is briefly in neither.
+        /// </summary>
+        private void WatchCursorMode()
+        {
+            if (mCursor == null || mCursorGrid) { mOutOfBuildSince = DateTime.MaxValue; return; }
+            if (InBuildOrBuyMode()) { mOutOfBuildSince = DateTime.MaxValue; return; }
+            if (mOutOfBuildSince == DateTime.MaxValue) { mOutOfBuildSince = DateTime.Now; return; }
+            if ((DateTime.Now - mOutOfBuildSince).TotalSeconds < 1) return;
+            mOutOfBuildSince = DateTime.MaxValue;
+            Bootstrap.Log("live mode: build cursor off");
+            StopCursor();
+        }
+
+        /// <summary>The lot grid only reads: these keys belong to the build cursor.</summary>
+        private bool GridRefuses(int key)
+        {
+            if (!mCursorGrid) return false;
+            switch (key)
+            {
+                case kVkReturn: case 46 /* Delete */: case 77 /* M */: case 83 /* S */:
+                case 68 /* D */: case 70 /* F */: case 9 /* Tab */: case kVkR:
+                    Bootstrap.Say("The lot grid only reads the lot. For placing and building, press F2 or F3, then Ctrl+Alt+B.");
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>The cursor is on and nothing (dialog or mod menu) sits over it.</summary>
+        private bool CursorActive()
+        {
+            return mCursor != null && !mIsModal && mHub == null && mBuy == null && mPie == null;
+        }
+
+        private void StopCursor()
+        {
+            if (mCursor == null) return;
+            mCursor.Stop();
+            mCursor = null;
+            mSurfaceHandle = 0u;
+            if (mCursorGrid)
+            {
+                mCursorGrid = false;
+                Bootstrap.Log("lot grid off");
+                Bootstrap.Say("Lot grid off.");
+                return;
+            }
+            Bootstrap.Log("build cursor off");
+            if (InGameBuyMode() && mBuy == null)
+            {
+                // Still in buy mode: back to the catalogue, as Sims 4 Access.
+                mPie = null;
+                mBuy = new BuyState();
+                mBuyCursor = new int[4];
+                Bootstrap.Say("Build cursor off. Catalogue.");
+                ShowBuyLevel(0);
+                return;
+            }
+            Bootstrap.Say("Build cursor off.");
+        }
+
+        /// <summary>The build cursor's keys. True if the key was one of them.</summary>
+        private bool CursorKey(int key, int mods)
+        {
+            if (GridRefuses(key)) return true;
+            bool shift = (mods >= 0 && (mods & 1) != 0) || mShiftOnlyForKey;
+            switch (key)
+            {
+                case kVkUp: mCursor.Move(0); return true;
+                case kVkRight: mCursor.Move(1); return true;
+                case kVkDown: mCursor.Move(2); return true;
+                case kVkLeft: mCursor.Move(3); return true;
+                case kVkPageUp: mCursor.ChangeFloor(1); return true;
+                case kVkPageDown: mCursor.ChangeFloor(-1); return true;
+                case kVkR: mCursor.Rotate(shift ? -1 : 1); return true;
+                case kVkReturn: mCursor.Place(); return true;
+                case kVkSpace: Bootstrap.Say(mCursor.Describe(false)); return true;
+                case kVkHome: mCursor.JumpToLast(); return true;
+                case 46 /* Delete */: mCursor.Sell(); return true;
+                case 83 /* S */: mCursor.MarkStart(); return true;
+                case 68 /* D */:
+                    if (shift) mCursor.DrawRoom();
+                    else mCursor.DrawWall();
+                    return true;
+                case 70 /* F */: mCursor.PaintFloor(); return true;
+                case 77 /* M */: mCursor.MoveKey(); return true;
+                case 9 /* Tab */:
+                    // Back to the catalogue; Escape at its top comes back here.
+                    mPie = null;
+                    mBuy = new BuyState();
+                    mBuyCursor = new int[4];
+                    Bootstrap.Say("Catalogue. Escape at the top returns to the build cursor.");
+                    ShowBuyLevel(0);
+                    return true;
+                case kVkEscape:
+                case kVkBack:
+                    if (mCursor.CancelMove()) return true;   // first Escape cancels a move
+                    StopCursor();
+                    return true;
+            }
+            if (key >= 49 && key <= 54) { mCursor.Detail(key - 48); return true; }
+            return false;
+        }
+
+        // ------------------------------------------- the accessibility menu
+        private string mHub;          // null = closed; else Hub.Root or a sub-level
+        private int mHubCursor;       // where the cursor was on the top level
+
+        private void OpenHub()
+        {
+            mPie = null;
+            mHub = Hub.Root;
+            mHubCursor = 0;
+            Bootstrap.Log("accessibility menu opened");
+            ShowHub(0, true);
+        }
+
+        private void ShowHub(int cursor, bool announce)
+        {
+            mItems = Hub.Items(mHub, mScannerOff);
+            mScanner = false;
+            mSpokenGroup = null;
+            mScreenName = "Accessibility menu";
+            mIndex = (cursor >= 0 && cursor < mItems.Count) ? cursor : 0;
+            if (announce)
+            {
+                // The level's name, so you always know where you are.
+                mSpokenGroup = mItems.Count > mIndex ? mItems[mIndex].Group : null;
+                Bootstrap.Say(Hub.Title(mHub) + ", " + mItems.Count + (mItems.Count == 1 ? " item. " : " items. ") + Current());
+            }
+        }
+
+        private void RunHubCommand(Item item)
+        {
+            string c = item.Command ?? "none";
+            Bootstrap.Log("accessibility menu: " + c);
+            if (c.StartsWith("open:"))
+            {
+                mHubCursor = mIndex;
+                mHub = c.Substring(5);
+                ShowHub(0, true);
+                return;
+            }
+            if (c.StartsWith("read:"))
+            {
+                Bootstrap.Say(Hub.Readout(c.Substring(5)));
+                return;
+            }
+            if (c.StartsWith("toggle:"))
+            {
+                bool on = Hub.ToggleSetting(c.Substring(7));
+                Bootstrap.Log("setting " + c.Substring(7) + " -> " + on);
+                Bootstrap.Say(on ? "On." : "Off.");
+                ShowHub(mIndex, false);
+                return;
+            }
+            switch (c)
+            {
+                case "cancel":
+                    Hub.CancelAction(item);
+                    ShowHub(mIndex, false);
+                    return;
+                case "switch":
+                    mHub = null;
+                    Who.Select(item.Sim);
+                    mSurfaceHandle = 0u;
+                    return;
+                case "phone":
+                    mHub = null;
+                    OpenPhone();
+                    return;
+                case "catalogue":
+                    mHub = null;
+                    OpenBuy();
+                    return;
+                case "self":
+                    {
+                        // The pie menu on your own Sim, as clicking them does.
+                        Sims3.Gameplay.Actors.Sim me = Who.Active();
+                        if (me == null) { Bootstrap.Say("No Sim is being played right now."); return; }
+                        Item self = new Item();
+                        self.Kind = "ScanTarget";
+                        self.Obj = me;
+                        self.Text = Words.Clean(me.Name);
+                        mHub = null;
+                        OpenPie(self);
+                        return;
+                    }
+                case "roof":
+                    BuildTools.Roof(CursorOrHomeLot());
+                    return;
+                case "roofoff":
+                    BuildTools.RemoveRoofs(CursorOrHomeLot());
+                    return;
+                case "label":
+                    mHub = null;
+                    StartRoomLabel();
+                    return;
+                case "pickwall":
+                case "pickfloor":
+                    if (!BuildTools.InBuildMode())
+                    {
+                        Bootstrap.Say("These go in in build mode. Press F3, then choose again.");
+                        return;
+                    }
+                    mHub = null;
+                    Buy.Chosen = null;
+                    if (c == "pickwall") StartCursor(null, item.Product, null);
+                    else StartCursor(null, null, item.Preset);
+                    return;
+                case "search":
+                    mHub = null;
+                    StartCatalogSearch();
+                    return;
+                case "scanner":
+                    mScannerOff = !mScannerOff;
+                    Bootstrap.Log("scanner " + (mScannerOff ? "off" : "on") + " (menu)");
+                    Bootstrap.Say(mScannerOff ? "Scanner off." : "Scanner on.");
+                    ShowHub(mIndex, false);
+                    return;
+            }
+            Bootstrap.Say(item.Text + ".");
+        }
+
+        /// <summary>Open the catalogue at its top level: Search, By room, By function.</summary>
         private void OpenBuy()
         {
             mPie = null;
             mBuy = new BuyState();
             mBuyCursor = new int[4];
-            Bootstrap.Say("Buy mode.");
+            Bootstrap.Say("Catalogue.");
             ShowBuyLevel(0);
+        }
+
+        private static bool InGameBuyMode()
+        {
+            try { return Responder.Instance.InBuyMode; }
+            catch { return false; }
+        }
+
+        // The game's buy mode (F2), as last seen, so entering it can be noticed.
+        private bool mWasInBuyMode;
+        // The catalogue was opened by entering the game's buy mode (closes with it).
+        private bool mBuyFromGame;
+
+        /// <summary>
+        /// F2: the moment the game enters buy mode, put the player on the
+        /// catalogue (Sims 4 Access does the same with Tab into its catalog).
+        /// Leaving buy mode (F1, F3, Escape) closes it again.
+        /// </summary>
+        private void WatchGameBuyMode()
+        {
+            bool now = InGameBuyMode();
+            if (now == mWasInBuyMode) return;
+            mWasInBuyMode = now;
+            if (now)
+            {
+                Bootstrap.Log("game entered buy mode; opening the catalogue");
+                mBuyFromGame = true;
+                mPie = null;
+                mBuy = new BuyState();
+                mBuyCursor = new int[4];
+                mItems = Buy.Items(mBuy);
+                mScanner = false;
+                mSpokenGroup = null;
+                mIndex = 0;
+                Bootstrap.Say("Buy mode. Catalogue, " + mItems.Count + " choices. Escape goes back a level, " +
+                              "Ctrl+Alt+I or Shift+L searches. " + Current());
+            }
+            else
+            {
+                Bootstrap.Log("game left buy mode");
+                if (mCursor != null) StopCursor();     // F1 turns placement off, as in Sims 4 Access
+                if (mBuyFromGame)
+                {
+                    mBuyFromGame = false;
+                    mBuy = null;
+                    mSurfaceHandle = 0u;
+                }
+            }
         }
 
         /// <summary>Show the buy level the player is now on, cursor at the given row.</summary>
@@ -2473,6 +4656,25 @@ namespace Sims3Access
             if (mItems.Count == 0) return;
             Item item = mItems[mIndex];
 
+            if (mIsModal && IsDoNotShowAgain(item))
+            {
+                // Flipped here, not through Toggle(): Toggle falls back to
+                // Activate() on failure, and Activate would send it straight
+                // back - an uncatchable stack overflow if the box is disposed
+                // as the dialog closes.
+                ToggleCheckbox(item);
+                return;
+            }
+            // Main menu "Delete saved game" (MainMenu.mDeleteTownButton): its
+            // confirmation will open on Cancel.
+            if (item.Id == kDeleteTownButtonId) mConfirmDestructive = true;
+            if (mIsModal)
+            {
+                mActivatedModal = HandleOf(mMenu);
+                mActivatedButton = item.Target as Button;
+                mActivatedHadDialog = DialogFor(mMenu) != null;
+            }
+
             if (item.Kind == "StartGame")
             {
                 StartPlaying();
@@ -2489,12 +4691,47 @@ namespace Sims3Access
 
             if (item.Kind == "ScanTarget" || item.Kind == "ScanInventory" || item.Kind == "ScanLot")
             {
+                mHub = null;     // a thing from the accessibility menu's room list
                 OpenPie(item);
                 return;
             }
             if (item.Kind == "BuyUndo")
             {
                 Buy.UndoLast();
+                return;
+            }
+            if (item.Kind == "Hub")
+            {
+                RunHubCommand(item);
+                return;
+            }
+            if (item.Kind == "BuySearch")
+            {
+                if (mBuy != null) mBuyCursor[3] = mIndex;
+                StartCatalogSearch();
+                return;
+            }
+            if (item.Kind == "BuyView" && mBuy != null)
+            {
+                mBuyCursor[3] = mIndex;
+                mBuy.View = (int)item.BuyFlag;
+                ShowBuyLevel(0);
+                return;
+            }
+            if (item.Kind == "BuyRoomType" && mBuy != null)
+            {
+                mBuyCursor[0] = mIndex;
+                mBuy.Room = item.BuyFlag;
+                mBuy.RoomName = FirstPart(item.Text);
+                ShowBuyLevel(0);
+                return;
+            }
+            if (item.Kind == "BuyRoomSub" && mBuy != null)
+            {
+                mBuyCursor[1] = mIndex;
+                mBuy.RoomSub = item.BuySubFlag;
+                mBuy.RoomSubName = FirstPart(item.Text);
+                ShowBuyLevel(0);
                 return;
             }
             if (item.Kind == "BuyCategory" && mBuy != null)
@@ -2513,10 +4750,16 @@ namespace Sims3Access
                 ShowBuyLevel(0);
                 return;
             }
+            if (item.Kind == "BuyCursor")
+            {
+                StartCursor(item.Product);
+                return;
+            }
             if (item.Kind == "BuyProduct" && mBuy != null)
             {
                 mBuyCursor[2] = mIndex;
                 mBuy.Product = item.Product;
+                Buy.Chosen = item.Product;      // picked up, as Sims 4 Access: Ctrl+Alt+B places it
                 ShowBuyLevel(0);
                 return;
             }
@@ -2542,6 +4785,127 @@ namespace Sims3Access
             if (item.Kind == "MapPick")
             {
                 MapPickerScreen.Choose(item);
+                // Straight on to Confirm, so the next Enter goes there.
+                for (int i = 0; i < mItems.Count; i++)
+                {
+                    string t = mItems[i].Text ?? "";
+                    if (mItems[i].Target is Button && (t.StartsWith("Confirm") || t.StartsWith("Accept") || t.StartsWith("OK")))
+                    {
+                        mIndex = i;
+                        break;
+                    }
+                }
+                return;
+            }
+            if (item.Kind == "BinSim")
+            {
+                SimBinScreen.Choose(item);
+                return;
+            }
+            if (item.Kind == "FamilyPair")
+            {
+                FamilyScreen.OpenPair(item);
+                mSurfaceHandle = 0u;      // read the choices as a new screen
+                return;
+            }
+            if (item.Kind == "FamilyChoice")
+            {
+                FamilyScreen.Choose(item);
+                mSurfaceHandle = 0u;      // back to the list of pairs
+                return;
+            }
+            if (item.Kind == "HouseholdSim")
+            {
+                CasScreen.EditHouseholdSim(item);
+                mSurfaceHandle = 0u;
+                return;
+            }
+            if (item.Kind == "PickTrait" || item.Kind == "PickTraitRemove" || item.Kind == "PickTraitRandom")
+            {
+                if (item.Kind == "PickTraitRemove") TraitPickerScreen.Remove(item);
+                else if (item.Kind == "PickTraitRandom") TraitPickerScreen.AddRandom(mItems);
+                else TraitPickerScreen.Toggle(item);
+                // Re-read in place: states change, the cursor stays put.
+                int at = mIndex;
+                Rescan();
+                if (at < mItems.Count) mIndex = at;
+                return;
+            }
+            if (item.Kind == "CasTraits")
+            {
+                CasScreen.OpenTraitPicker();
+                // The picker is a new dialog; read it when it appears.
+                mSurfaceHandle = 0u;
+                return;
+            }
+            if (item.Kind == "CasWish")
+            {
+                CasScreen.OpenWishList();
+                if (CasScreen.PickingWish)
+                {
+                    Rescan();
+                    mIndex = 0;
+                    mSpokenGroup = null;
+                    Bootstrap.Say("Lifetime wishes, " + mItems.Count + ". Enter picks, Space describes, Escape goes back. " + Current());
+                }
+                return;
+            }
+            if (item.Kind == "CasQuick")
+            {
+                CasScreen.QuickCreate();
+                return;
+            }
+            if (item.Kind == "CasWishPick")
+            {
+                CasScreen.PickWish(item);
+                ReturnToCasItem("CasWish");
+                return;
+            }
+            if (item.Kind == "CasVoice")
+            {
+                CasScreen.StepVoice(1);
+                RefreshInPlace();
+                return;
+            }
+            if (item.Kind == "CasPitch")
+            {
+                Bootstrap.Say("Left and right change the pitch.");
+                return;
+            }
+            if (item.Kind == "MainMenuSave")
+            {
+                // What to do with this save: Play, Copy, Delete, Back.
+                MainMenuScreen.OpenOptions(item);
+                mSaveCursor = mIndex;
+                Rescan();
+                mIndex = 0;
+                mSpokenGroup = null;
+                Bootstrap.Say(FirstPartOf(item.Text) + ". " + (mItems.Count - 1) + " options. Up and Down move, Enter chooses, Escape goes back. " + Current());
+                return;
+            }
+            if (item.Kind == "MainMenuSaveOption")
+            {
+                RunSaveOption(item);
+                return;
+            }
+            if (item.Kind == "PlayHousehold")
+            {
+                HouseholdChoiceScreen.Play(item);
+                mSurfaceHandle = 0u;     // the loading screen comes next
+                return;
+            }
+            if (item.Kind == "PlayFlowAction")
+            {
+                HouseholdChoiceScreen.Run(item);
+                mSurfaceHandle = 0u;
+                return;
+            }
+            if (item.Kind == "MainMenuWorld")
+            {
+                MainMenuScreen.Choose(item);
+                // Whatever comes next - the login prompt or the loading
+                // screen - is a new surface and should be read as one.
+                mSurfaceHandle = 0u;
                 return;
             }
             if (item.Kind == "TableRow")
@@ -2621,7 +4985,26 @@ namespace Sims3Access
             }
             if (item.Kind == "CasChoice")
             {
-                CycleCasChoice(item);
+                // A short list to choose from, Up and Down, as the wish list.
+                CasField field = item.CasField;
+                CasScreen.OpenChoiceList(field);
+                if (CasScreen.Choosing == CasField.None) { CycleCasChoice(item); return; }
+                Rescan();
+                mIndex = 0;
+                for (int i = 0; i < mItems.Count; i++)
+                {
+                    if ((mItems[i].Text ?? "").EndsWith(", current")) { mIndex = i; break; }
+                }
+                mSpokenGroup = null;
+                Bootstrap.Say((field == CasField.Gender ? "Gender" : "Age") + ", " + mItems.Count +
+                              " choices. Up and Down move, Enter picks, Escape goes back. " + Current());
+                return;
+            }
+            if (item.Kind == "CasChoicePick")
+            {
+                CasField field = item.CasField;
+                CasScreen.PickChoice(item);
+                ReturnToCasChoice(field);
                 return;
             }
 
@@ -2660,6 +5043,14 @@ namespace Sims3Access
                 return;
             }
 
+            // A greyed-out button does nothing for a mouse either; pressing
+            // one threw inside the game ("Nullable object must have a value").
+            if (item.Disabled)
+            {
+                Bootstrap.Say(item.Text + " is unavailable right now.");
+                return;
+            }
+
             try
             {
                 uint handle = HandleOf(item.Target);
@@ -2680,7 +5071,14 @@ namespace Sims3Access
                 // control being a button, not about which id it happens to use.
                 bool buttonInDialog = mIsModal && (item.Target is Button);
 
-                Send(handle, kButtonClickEvent, "click", item.Id);
+                // In a dialog, run the button's own Click handlers directly:
+                // the native click never reached Create-a-Sim's "Name" dialog
+                // Accept (id 32), so it could not be closed once the game's
+                // Enter stopped accepting it by accident.
+                if (!buttonInDialog || !InvokeClickHandlers((Button)item.Target))
+                {
+                    Send(handle, kButtonClickEvent, "click", item.Id);
+                }
                 if (!buttonInDialog)
                 {
                     Send(handle, kMouseDownEvent, "mousedown", item.Id);
@@ -2695,6 +5093,7 @@ namespace Sims3Access
                     if (dialog != 0)
                     {
                         int code = IsCancel(item.Text) ? kCancelTrigger : kOkTrigger;
+                        if (code == kOkTrigger) RestoreDialogSelection();
                         SendTrigger(dialog, code);
                     }
                 }
@@ -2709,11 +5108,290 @@ namespace Sims3Access
             }
         }
 
+        /// <summary>
+        /// A visible modal, not the one the player just answered, with at least
+        /// one enabled button. The answered login prompt lingers through the
+        /// start of a load with "Return to Menu" still enabled; it is not live.
+        /// </summary>
+        private bool LiveModalUp()
+        {
+            try
+            {
+                WindowBase modal = UIManager.GetModalWindow();
+                if (modal == null || modal.Disposed || !modal.Visible) return false;
+                if (mActivatedModal != 0u && HandleOf(modal) == mActivatedModal) return false;
+                return HasEnabledButton(modal, 0);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool HasEnabledButton(WindowBase win, int depth)
+        {
+            if (win == null || depth > 8) return false;
+            try
+            {
+                if (!win.Visible) return false;
+                Button b = win as Button;
+                if (b != null && b.Enabled && !InsideScrollbar(b)) return true;
+            }
+            catch
+            {
+                return false;
+            }
+            for (uint i = 0; ; i++)
+            {
+                WindowBase child;
+                try { child = win.GetChildByIndex(i); }
+                catch { break; }
+                if (child == null) break;
+                if (HasEnabledButton(child, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>An item that opens a further list (Right opens it, as Enter does).</summary>
+        private static bool IsOpener(Item item)
+        {
+            switch (item.Kind)
+            {
+                case "BuyView": case "BuyRoomType": case "BuyRoomSub": case "BuyCategory": case "BuySub":
+                case "Submenu": case "PiePicker": case "FamilyPair": case "CasWish": case "CasTraits":
+                    return true;
+                case "Hub":
+                    return item.Command != null && item.Command.StartsWith("open:");
+            }
+            return false;
+        }
+
+        /// <summary>Is this window part of a Create-a-Sim panel (a CAS* class above it)?</summary>
+        private static bool InsideCas(WindowBase win)
+        {
+            WindowBase w = win;
+            for (int i = 0; i < 20 && w != null; i++)
+            {
+                try
+                {
+                    if (w.GetType().Name.StartsWith("CAS")) return true;
+                    w = w.Parent;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Re-read the screen and keep the cursor where it is.</summary>
+        private void RefreshInPlace()
+        {
+            int at = mIndex;
+            Rescan();
+            if (at < mItems.Count) mIndex = at;
+        }
+
+        /// <summary>Re-read Create-a-Sim and put the cursor on the item of this kind.</summary>
+        // ------------------------------------------- main menu save options
+        private int mSaveCursor;
+
+        private static string FirstPartOf(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            int comma = text.IndexOf(", ");
+            return comma < 0 ? text : text.Substring(0, comma);
+        }
+
+        private void RunSaveOption(Item option)
+        {
+            Item save = MainMenuScreen.OptionsSave;
+            string c = option.Command ?? "back";
+            Bootstrap.Log("main menu save option: " + c);
+            if (c == "back" || save == null)
+            {
+                CloseSaveOptions();
+                return;
+            }
+            if (c == "play")
+            {
+                MainMenuScreen.CloseOptions();
+                MainMenuScreen.Choose(save);
+                mSurfaceHandle = 0u;     // the login prompt or loading screen comes next
+                return;
+            }
+            string saveName = FirstPartOf(save.Text);
+            if (c == "delete")
+            {
+                // The mod's own question first, No on top.
+                MainMenuScreen.AskDelete();
+                Rescan();
+                mIndex = 0;
+                mSpokenGroup = mItems.Count > 0 ? mItems[0].Group : null;
+                Bootstrap.Say("Delete " + saveName + "? " + Current());
+                return;
+            }
+            if (c == "deleteno")
+            {
+                MainMenuScreen.CancelDelete();
+                Rescan();
+                mIndex = 0;
+                mSpokenGroup = mItems.Count > 0 ? mItems[0].Group : null;
+                Bootstrap.Say(saveName + " kept. " + Current());
+                return;
+            }
+            if (c == "deleteyes") c = "delete";
+            Button b = MainMenuScreen.SaveButton(option, c);
+            if (b == null)
+            {
+                Bootstrap.Say("Could not find the game's " + (c == "copy" ? "Copy" : "Delete") + " button.");
+                return;
+            }
+            // Not refused when greyed out: after one delete the game leaves
+            // Copy and Delete greyed until a save picture is clicked again,
+            // yet both only need a save selected (SaveButton selects it), so
+            // "not available" was wrong for every save after the first.
+            MainMenuScreen.CloseOptions();
+            if (c == "delete")
+            {
+                // Already confirmed on our own question: answer the game's
+                // "are you sure" for the player when it opens.
+                mAutoConfirmUntil = DateTime.Now.AddSeconds(6);
+                mDeletingName = saveName;
+                Bootstrap.Log("main menu: deleting " + saveName);
+                Bootstrap.Say("Deleting " + saveName + ".");
+            }
+            else
+            {
+                // Copy asks for a name: go straight into typing it.
+                mSearchAuto = true;
+            }
+            // The button's own handlers, which do not care that it is greyed;
+            // a native click on a greyed button is ignored.
+            if (!InvokeClickHandlers(b)) PressButton(b);
+            mSurfaceHandle = 0u;
+        }
+
+        private DateTime mAutoConfirmUntil = DateTime.MinValue;
+        private string mDeletingName;
+
+        private void CloseSaveOptions()
+        {
+            MainMenuScreen.CloseOptions();
+            Rescan();
+            mIndex = (mSaveCursor >= 0 && mSaveCursor < mItems.Count) ? mSaveCursor : 0;
+            mSpokenGroup = null;
+            Bootstrap.Say("Saved games. " + Current());
+        }
+
+        /// <summary>Re-read Create-a-Sim with the cursor on the Gender or Age item.</summary>
+        private void ReturnToCasChoice(CasField field)
+        {
+            Rescan();
+            mIndex = 0;
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                if (mItems[i].Kind == "CasChoice" && mItems[i].CasField == field) { mIndex = i; break; }
+            }
+            mSpokenGroup = null;
+        }
+
+        /// <summary>The mod's own action menu for an object or Sim, as Enter in the scanner opens it (look mode's click falls back to this).</summary>
+        public static void OpenActionsFor(Sims3.Gameplay.Abstracts.GameObject o)
+        {
+            MenuReader reader = sInstance;
+            if (reader == null || o == null) return;
+            Item it = new Item();
+            it.Kind = "ScanTarget";
+            it.Obj = o;
+            try { it.Text = Words.Clean(o is Sims3.Gameplay.Actors.Sim ? ((Sims3.Gameplay.Actors.Sim)o).Name : o.GetLocalizedName()); } catch { it.Text = "That"; }
+            reader.mHub = null;
+            reader.OpenPie(it);
+        }
+
+        /// <summary>Press a game button through its own click handlers (for screens that press buttons for the player).</summary>
+        public static bool ClickGameButton(Button button)
+        {
+            return button != null && InvokeClickHandlers(button);
+        }
+
+        private void ReturnToCasItem(string kind)
+        {
+            Rescan();
+            mIndex = 0;
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                if (mItems[i].Kind == kind) { mIndex = i; break; }
+            }
+            mSpokenGroup = null;
+        }
+
+        private static string KeyName(int key)
+        {
+            switch (key)
+            {
+                case kVkReturn: return "Enter";
+                case kVkEscape: return "Escape";
+                case kVkUp: return "Up";
+                case kVkDown: return "Down";
+                case kVkLeft: return "Left";
+                case kVkRight: return "Right";
+                case kVkHome: return "Home";
+                case kVkEnd: return "End";
+                case kVkBack: return "Backspace";
+                case kVkSpace: return "Space";
+                case kVkPageUp: return "PageUp";
+                case kVkPageDown: return "PageDown";
+                case kVkF6: return "F6";
+                case kVkF7: return "F7";
+                case kVkF8: return "F8";
+            }
+            if (key >= 65 && key <= 90) return ((char)key).ToString();
+            return "vk" + key;
+        }
+
+        /// <summary>Flip a checkbox and tell its owner; never falls back to pressing.</summary>
+        private void ToggleCheckbox(Item item)
+        {
+            try
+            {
+                Button box = item.Target as Button;
+                if (box == null) return;
+                bool now = !box.Selected;
+                box.Selected = now;
+                uint handle = HandleOf(box);
+                if (handle != 0) Send(handle, kButtonClickEvent, "click", item.Id);
+                Bootstrap.Log("toggled " + item.Text + " -> " + now);
+                Bootstrap.Say(item.Text + ", " + (now ? "checked" : "not checked"));
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("checkbox toggle failed: " + ex.Message);
+                Bootstrap.Say("Could not change " + item.Text + ".");
+            }
+        }
+
         /// <summary>Space flips a checkbox; on anything else it presses.</summary>
         private void Toggle()
         {
             if (mItems.Count == 0) return;
             Item item = mItems[mIndex];
+            if (mIsModal && IsDoNotShowAgain(item))
+            {
+                ToggleCheckbox(item);
+                return;
+            }
+            if (item.Kind == "PickTrait" && item.Trait != null)
+            {
+                TraitPickerScreen.Describe(item);
+                return;
+            }
+            if (item.Kind == "CasWishPick" && item.Wish != null)
+            {
+                CasScreen.DescribeWish(item);
+                return;
+            }
             if (item.Kind == "BuyProduct" && item.Product != null)
             {
                 Bootstrap.Say(Buy.Describe(item.Product));
@@ -2765,6 +5443,8 @@ namespace Sims3Access
                 mEditing = item.Window;
                 mTyping = true;
                 mTypedAnything = false;
+                mPendingEdits.Clear();
+                mEditKnown = RawCaption(mEditing);
                 string current = null;
                 try { current = Clean(item.Window.Caption); } catch { }
                 Bootstrap.Say("Editing. " +
@@ -2787,55 +5467,163 @@ namespace Sims3Access
         private void TypeCharacter(int code)
         {
             if (mEditing == null || code < 32 || code > 0xFFFF) return;
-            try
+            QueueEdit(code);
+        }
+
+        // Some boxes (the search box, StringInputDialog) type for themselves
+        // once focused; others never see the keys. Writing every letter
+        // ourselves doubled them in the first kind; writing none left the
+        // second kind empty. So each keystroke waits one frame: if the box
+        // changed by then the game typed it, otherwise the mod does. Either
+        // way the letter is spoken.
+        private readonly List<int> mPendingEdits = new List<int>();   // char codes; 8 = backspace
+        private int mPendingFrame;
+        private string mEditKnown;      // the box's text as we last saw it
+
+        private void QueueEdit(int code)
+        {
+            if (mEditKnown == null) mEditKnown = RawCaption(mEditing);
+            mPendingEdits.Add(code);
+            mPendingFrame = mAttempts;
+        }
+
+        private static string RawCaption(WindowBase w)
+        {
+            try { return w == null ? "" : (w.Caption ?? ""); }
+            catch { return ""; }
+        }
+
+        /// <summary>
+        /// What changed between two versions of a box's text, as a screen
+        /// reader says it: the letters added, or "Deleted x" and what is left.
+        /// </summary>
+        private static string EditDiff(string was, string now)
+        {
+            was = was ?? ""; now = now ?? "";
+            if (Words.Clean(was) == "Click Here to Edit") was = "";
+            if (now.Length > was.Length && now.StartsWith(was))
             {
-                string now = Clean(mEditing.Caption) ?? "";
-                // The game seeds these fields with prompt text; the first
-                // keystroke should replace it, not append to it.
+                List<string> added = new List<string>();
+                foreach (char ch in now.Substring(was.Length)) added.Add(CharWord(ch));
+                return string.Join(", ", added.ToArray());
+            }
+            if (now.Length < was.Length && was.StartsWith(now))
+            {
+                string gone = was.Substring(now.Length);
+                string left = Words.Clean(now) ?? "";
+                return "Deleted " + (gone.Length == 1 ? CharWord(gone[0]) : Words.Clean(gone)) +
+                       (left.Length == 0 ? ", empty" : left.Length <= 20 ? ", " + left : "");
+            }
+            string whole = Words.Clean(now);
+            return string.IsNullOrEmpty(whole) ? "Empty" : whole;
+        }
+
+        private void ProcessPendingEdits()
+        {
+            if (mEditing == null) { mPendingEdits.Clear(); return; }
+            if (mPendingEdits.Count == 0)
+            {
+                // Boxes that type for themselves (the search box) never pass
+                // their letters on to the mod - only the result shows. So
+                // watch the text and say whatever changed.
+                if (!mTyping) return;
+                string seen = RawCaption(mEditing);
+                if (mEditKnown == null) { mEditKnown = seen; return; }
+                if (seen != mEditKnown)
+                {
+                    string change = EditDiff(mEditKnown, seen);
+                    mEditKnown = seen;
+                    mTypedAnything = true;
+                    Bootstrap.Say(change);
+                }
+                return;
+            }
+            if (mAttempts <= mPendingFrame) return;     // give the game its frame
+            string now = RawCaption(mEditing);
+            bool gameTyped = now != mEditKnown;
+            if (gameTyped)
+            {
+                // The game did it: say what actually changed, not what we
+                // guessed the keys would do.
+                mPendingEdits.Clear();
+                string typed = EditDiff(mEditKnown, now);
+                mEditKnown = now;
+                mTypedAnything = true;
+                Bootstrap.Say(typed);
+                return;
+            }
+            string text = mEditKnown ?? "";
+            List<string> said = new List<string>();
+            foreach (int code in mPendingEdits)
+            {
+                // The game seeds some boxes with prompt text; the first
+                // keystroke replaces it.
                 if (!mTypedAnything)
                 {
                     mTypedAnything = true;
-                    if (now == "Click Here to Edit") now = "";
+                    if (Words.Clean(text) == "Click Here to Edit") text = "";
                 }
-                mEditing.Caption = now + (char)code;
+                if (code == 8)
+                {
+                    if (text.Length == 0) { said.Add("Empty"); continue; }
+                    char gone = text[text.Length - 1];
+                    text = text.Substring(0, text.Length - 1);
+                    string left = Words.Clean(text) ?? "";
+                    said.Add("Deleted " + CharWord(gone) +
+                             (left.Length == 0 ? ", empty" : left.Length <= 20 ? ", " + left : ""));
+                }
+                else
+                {
+                    text += (char)code;
+                    said.Add(CharWord((char)code));
+                }
             }
-            catch (Exception ex)
+            mPendingEdits.Clear();
+            if (gameTyped)
             {
-                Bootstrap.Log("typing failed: " + ex.Message);
+                text = now;
             }
+            else
+            {
+                try { mEditing.Caption = text; }
+                catch (Exception ex) { Bootstrap.Log("typing failed: " + ex.Message); }
+            }
+            mEditKnown = text;
+            Bootstrap.Say(string.Join(", ", said.ToArray()));
+        }
+
+        /// <summary>A typed character as a screen reader would say it.</summary>
+        private static string CharWord(char c)
+        {
+            switch (c)
+            {
+                case ' ': return "space";
+                case '.': return "dot";
+                case ',': return "comma";
+                case '-': return "dash";
+                case '\'': return "apostrophe";
+                case '&': return "and";
+            }
+            return c.ToString();
         }
 
         private void Backspace()
         {
             if (mEditing == null) return;
-            try
-            {
-                string now = Clean(mEditing.Caption) ?? "";
-                if (!mTypedAnything)
-                {
-                    mTypedAnything = true;
-                    if (now == "Click Here to Edit") now = "";
-                }
-                if (now.Length > 0)
-                {
-                    mEditing.Caption = now.Substring(0, now.Length - 1);
-                    Bootstrap.Say("deleted");
-                }
-                else
-                {
-                    Bootstrap.Say("empty");
-                }
-            }
-            catch (Exception ex)
-            {
-                Bootstrap.Log("backspace failed: " + ex.Message);
-            }
+            QueueEdit(8);
         }
 
         private bool mTypedAnything;
 
         private void StopTyping()
         {
+            // Letters still waiting for their frame go in first.
+            if (mPendingEdits.Count > 0)
+            {
+                mPendingFrame = int.MinValue;
+                try { ProcessPendingEdits(); } catch { }
+            }
+            mEditKnown = null;
             string text = null;
             try { if (mEditing != null) text = Clean(mEditing.Caption); }
             catch { }
@@ -3277,6 +6065,25 @@ namespace Sims3Access
         /// quietly ignored. Every click we sent to a dialog fell through both
         /// branches and did nothing at all.
         /// </summary>
+        /// <summary>
+        /// Press a real Button the way its Click handler expects, for
+        /// providers that know exactly which button they mean.
+        /// </summary>
+        public static bool PressButton(Button button)
+        {
+            if (button == null)
+            {
+                Bootstrap.Log("press: no button");
+                return false;
+            }
+            uint handle = HandleOf(button);
+            if (handle == 0) return false;
+            uint id = 0;
+            try { id = button.ID; } catch { }
+            Send(handle, kButtonClickEvent, "press", id);
+            return true;
+        }
+
         private static bool Send(uint handle, uint eventType, string label,
                                  uint buttonId)
         {
@@ -3308,8 +6115,129 @@ namespace Sims3Access
             {
                 case 3604647425u: return "Start playing this town";
                 case 3604647169u: return "New game panel";
+                // BorderTreatmentsController: the frame round the screen.
+                case 114544657u: return "Recording video. Stop recording";
+                case 114544658u: return "Paused. Unpause";
+                case 114544659u: return "Map view. Leave map view";
                 default: return null;
             }
+        }
+
+        /// <summary>
+        /// A household portrait in the HUD's Skewer (the column of faces):
+        /// slot containers 4143817985-92 (Sims) and 4143818017-24 (pets), the
+        /// portrait itself is child 3, its "go home" button child 4. The game
+        /// keeps who is in each slot in Skewer.mHouseholdItems[i].mSimInfo.
+        /// Null if this is not a portrait button.
+        /// </summary>
+        private static string SkewerName(WindowBase win, out bool goHome)
+        {
+            goHome = false;
+            try
+            {
+                uint id = win.ID;
+                if (id != 3u && id != 4u) return null;
+                WindowBase slot = win.Parent;
+                if (slot == null) return null;
+                uint sid = slot.ID;
+                bool pet = sid >= 4143818017u && sid <= 4143818024u;
+                if (!pet && (sid < 4143817985u || sid > 4143817992u)) return null;
+                int index = (int)(sid - (pet ? 4143818017u : 4143817985u));
+                goHome = id == 4u;
+                Type skewer = typeof(Sims3.UI.Hud.SimInfo).Assembly.GetType("Sims3.UI.Hud.Skewer");
+                if (skewer == null) return null;
+                object instance = skewer.GetField("sInstance", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                Array slots = skewer.GetField(pet ? "mPetItems" : "mHouseholdItems", BindingFlags.NonPublic | BindingFlags.Instance)
+                                    .GetValue(instance) as Array;
+                if (slots == null || index >= slots.Length) return null;
+                object entry = slots.GetValue(index);
+                Sims3.UI.Hud.SimInfo info = entry.GetType().GetField("mSimInfo").GetValue(entry) as Sims3.UI.Hud.SimInfo;
+                return info == null ? null : Words.Clean(info.mName);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The household Sim with this name, for the portrait buttons.</summary>
+        private static Sims3.Gameplay.Actors.Sim SimNamed(string name)
+        {
+            foreach (Sims3.Gameplay.Actors.Sim s in Who.Household())
+            {
+                try { if (Words.Clean(s.FullName) == name || Words.Clean(s.FirstName) == name) return s; } catch { }
+            }
+            return null;
+        }
+
+        /// <summary>The nearest ancestor (up to 7 levels) whose class name contains this, or null.</summary>
+        private static WindowBase AncestorOfType(WindowBase win, string type)
+        {
+            WindowBase w = win;
+            for (int i = 0; i < 7 && w != null; i++)
+            {
+                try { w = w.Parent; } catch { return null; }
+                if (w == null) return null;
+                string n = null;
+                try { n = w.GetType().Name; } catch { }
+                if (n != null && n.Contains(type)) return w;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Icon buttons the game never names, recognised by where they sit:
+        /// a notification's close and picture buttons (StyledNotification ids
+        /// 20, 5 and 7, inside the notification tray's slide window
+        /// 160758027), the action queue's cancel buttons, the Sim portrait.
+        /// </summary>
+        private static string NameByPlace(WindowBase win, uint id)
+        {
+            bool inTray = false;
+            try
+            {
+                WindowBase w = win;
+                for (int i = 0; i < 5 && w != null; i++)
+                {
+                    w = w.Parent;
+                    if (w != null && w.ID == 160758027u) { inTray = true; break; }
+                }
+            }
+            catch
+            {
+            }
+            if (inTray || AncestorOfType(win, "Notification") != null)
+            {
+                if (id == 20u) return "Close this notification";
+                if (id == 5u || id == 7u) return "Look at who this notification is about";
+                if (id == 11u) return "Notification, previous choice";
+                if (id == 12u) return "Notification, next choice";
+            }
+            WindowBase queued = AncestorOfType(win, "InteractionQueueItem");
+            if (queued != null)
+            {
+                string action = null;
+                try
+                {
+                    Sims3.Gameplay.Actors.Sim sim = Who.Active();
+                    uint at = queued.ID;
+                    if (sim != null)
+                    {
+                        List<Sims3.Gameplay.Interactions.InteractionInstance> list =
+                            new List<Sims3.Gameplay.Interactions.InteractionInstance>(sim.InteractionQueue.InteractionList);
+                        if (at < list.Count) action = Words.Clean(list[(int)at].GetInteractionName());
+                    }
+                }
+                catch
+                {
+                }
+                return string.IsNullOrEmpty(action) ? "Cancel this queued action" : "Cancel " + action;
+            }
+            if (AncestorOfType(win, "SimDisplay") != null) return "Your Sim's portrait";
+            bool goHome;
+            string portrait = SkewerName(win, out goHome);
+            if (portrait != null) return goHome ? "Send " + portrait + " home" : portrait + ", household portrait";
+            return null;
         }
 
         /// <summary>
@@ -3326,6 +6254,11 @@ namespace Sims3Access
             try { text = Clean(win.Caption); } catch { }
             if (!string.IsNullOrEmpty(text)) return text;
 
+            // Before the tooltip: slots whose tooltip is an instruction ("Add
+            // Traits" on every trait icon) but whose Tag holds the real thing.
+            text = SlotLabel(win, id);
+            if (!string.IsNullOrEmpty(text)) return text;
+
             try { text = Clean(win.TooltipText); } catch { }
             if (!string.IsNullOrEmpty(text)) return text;
 
@@ -3338,12 +6271,16 @@ namespace Sims3Access
             text = NameFor(id);
             if (!string.IsNullOrEmpty(text)) return text;
 
+            text = NameByPlace(win, id);
+            if (!string.IsNullOrEmpty(text)) return text;
+
             // A catalogue thumbnail carries no words at all - hairstyles,
             // freckles, clothing are pictures. But the grid cell's TAG is the
             // data object behind the picture, and the game names those itself
             // with CASUtils.PartDataGetName. Ask it the same question.
             text = NameFromTag(win);
             if (!string.IsNullOrEmpty(text)) return text;
+
 
             // Ask the IMMEDIATE parent only, and only for a tooltip.
             //
@@ -3422,6 +6359,77 @@ namespace Sims3Access
         ///
         /// so the names exist; most cells just never get one attached.
         /// </summary>
+        // Trait icons in Create-a-Sim (CASCharacter, CASRequiredItemsDialog):
+        // ids 83890177 + slot, the trait on the button's Tag.
+        private const uint kTraitSlot0 = 83890177u;
+        // Lifetime wish choices: ids 117440528 + slot. Named by tooltip once
+        // the Sim has traits; blank and disabled until then.
+        private const uint kWishSlot0 = 117440528u;
+        private const int kSlots = 5;
+        // Their containers (CASRequiredItemsDialog.InitTraits / InitLifetimeWish).
+        private const uint kTraitsPanel = 83886080u;
+        private const uint kWishPanel = 117440512u;
+
+        private static bool HasAncestor(WindowBase win, uint id)
+        {
+            WindowBase w = win;
+            for (int i = 0; i < 8 && w != null; i++)
+            {
+                try
+                {
+                    w = w.Parent;
+                    if (w != null && w.ID == id) return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Only typed, known data: the Tag is read for the trait and wish
+        /// slots and nothing else. Probing arbitrary Tag objects for a "Name"
+        /// property ran unknown game code from inside the reader's tick, and
+        /// the build that did it froze at the startup loading screen.
+        /// </summary>
+        private string SlotLabel(WindowBase win, uint id)
+        {
+            bool traitSlot = id >= kTraitSlot0 && id < kTraitSlot0 + kSlots;
+            bool wishSlot = id >= kWishSlot0 && id < kWishSlot0 + kSlots;
+            if (!traitSlot && !wishSlot) return null;
+            object tag = null;
+            try { tag = win.Tag; } catch { }
+            // Layout ids repeat across screens, so the id alone proves nothing:
+            // only inside Create-a-Sim's traits panel or lifetime-wish panel.
+            if (traitSlot && !(tag is ITraitEntryInfo) && !HasAncestor(win, kTraitsPanel)) return null;
+            if (wishSlot && !HasAncestor(win, kWishPanel)) return null;
+            if (id >= kTraitSlot0 && id < kTraitSlot0 + kSlots)
+            {
+                int n = (int)(id - kTraitSlot0) + 1;
+                ITraitEntryInfo trait = tag as ITraitEntryInfo;
+                string name = null;
+                // TraitNameInfo is a string KEY; the game localises it to show it.
+                if (trait != null)
+                {
+                    try { name = Clean(Responder.Instance.LocalizationModel.LocalizeString(trait.TraitNameInfo)); }
+                    catch { }
+                }
+                return string.IsNullOrEmpty(name) ? "Trait " + n + ", empty"
+                                                  : "Trait " + n + ", " + name;
+            }
+            if (id >= kWishSlot0 && id < kWishSlot0 + kSlots)
+            {
+                if (tag is Sims3.UI.Hud.IInitialMajorWish) return null;   // tooltip has the name
+                string tip = null;
+                try { tip = Clean(win.TooltipText); } catch { }
+                if (!string.IsNullOrEmpty(tip)) return null;
+                return "Lifetime wish " + ((int)(id - kWishSlot0) + 1) + ", choose traits first";
+            }
+            return null;
+        }
+
         private string NameFromTag(WindowBase win)
         {
             if (mGrid == null) return null;
@@ -3499,6 +6507,11 @@ namespace Sims3Access
                 bool visible = true;
                 try { visible = child.Visible; } catch { }
                 if (!visible) continue;
+                // A button's caption is a choice, not a title: the save-on-exit
+                // prompt was announced as "Dialog. Cancel".
+                bool isButton = false;
+                try { isButton = child is Button; } catch { }
+                if (isButton) continue;
                 string text = null;
                 try { text = Clean(child.Caption); } catch { }
                 if (!string.IsNullOrEmpty(text)) return text;
@@ -3513,6 +6526,40 @@ namespace Sims3Access
         /// same text twice - "Sunset Valley" appeared at [3] and [4]. One entry
         /// per clickable thing.
         /// </summary>
+        /// <summary>
+        /// The Options dialog's sliders carry a sentence as their tooltip
+        /// ("Controls the quality of reflections on water...") with the real
+        /// name and the setting as two texts after them ("Reflection Quality",
+        /// "Off"), read as three stops. Make them one: "Reflection Quality,
+        /// Off, slider". Sliders named by a short tooltip (Create-a-Sim's
+        /// "Adjust body weight") are left as they are.
+        /// </summary>
+        private void FixSliderLabels()
+        {
+            for (int i = 0; i < mItems.Count; i++)
+            {
+                Item s = mItems[i];
+                if (s.Slider == null || (s.Text ?? "").Length < 50) continue;
+                if (i + 1 >= mItems.Count) continue;
+                Item label = mItems[i + 1];
+                if (label.Slider != null || label.Clickable || (label.Text ?? "").Length > 40 || string.IsNullOrEmpty(label.Text)) continue;
+                string name = label.Text;
+                int remove = 1;
+                if (i + 2 < mItems.Count)
+                {
+                    Item value = mItems[i + 2];
+                    if (value.Slider == null && !value.Clickable && !string.IsNullOrEmpty(value.Text) && value.Text.Length <= 20)
+                    {
+                        name += ", " + value.Text;
+                        s.ValueText = value.Window;
+                        remove = 2;
+                    }
+                }
+                s.Text = name;
+                mItems.RemoveRange(i + 1, remove);
+            }
+        }
+
         private bool AlreadyHave(string text, WindowBase target)
         {
             if (target == null) return false;
@@ -3527,6 +6574,308 @@ namespace Sims3Access
         }
 
         /// <summary>The native window handle, which the wrappers keep to themselves.</summary>
+        /// <summary>
+        /// End a phrase with exactly one full stop: "adjust." + ". 41 of 44"
+        /// was read as "adjust.. 41 of 44".
+        /// </summary>
+        private static string Sentence(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            text = text.TrimEnd();
+            if (text.Length == 0) return "";
+            char last = text[text.Length - 1];
+            if (last == '.' || last == '?' || last == '!') return text;
+            return text + ".";
+        }
+
+        /// <summary>
+        /// Text with all whitespace removed, for "is this the same sentence":
+        /// a caption read two ways differs only in how its line breaks became
+        /// spaces ("logged in!  It is" against "logged in!It is").
+        /// </summary>
+        private static string Squash(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(text.Length);
+            foreach (char c in text) if (!char.IsWhiteSpace(c)) sb.Append(c);
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// A dialog that has been answered can stay on screen, every button
+        /// greyed out, until whatever it started takes over - the login prompt
+        /// sits there for seconds while a town begins to load. Nothing on it
+        /// can be pressed, so reading its buttons only invites pressing them.
+        /// </summary>
+        private bool ModalSpent()
+        {
+            // Only after the player pressed something in THIS dialog: a dialog
+            // waiting for input can have every button off too (a name box with
+            // OK greyed until something is typed, and no Cancel at all).
+            if (!mIsModal || mItems.Count == 0) return false;
+            if (mActivatedModal == 0u || mActivatedModal != HandleOf(mMenu)) return false;
+            foreach (Item it in mItems)
+            {
+                if (it.Kind == "TextEdit" || it.Grid != null) return false;
+            }
+            // The button just pressed has gone grey: the game took the answer
+            // and is busy with it ("Continue Without Log In" while a town
+            // starts loading), even though other buttons still look live.
+            // Only the dialog's own OK or Cancel: those end it. Other buttons
+            // can grey themselves out while the dialog carries on.
+            try
+            {
+                if (mActivatedButton != null && !mActivatedButton.Disposed &&
+                    !mActivatedButton.Enabled)
+                {
+                    ModalDialog dialog = DialogFor(mMenu);
+                    uint id = mActivatedButton.ID;
+                    if (dialog != null && (id == dialog.OkayID || id == dialog.CancelID)) return true;
+                }
+            }
+            catch
+            {
+            }
+            int buttons = 0;
+            foreach (Item it in mItems)
+            {
+                if (it.Kind == "TextEdit" || it.Grid != null) return false;
+                Button b = it.Target as Button;
+                if (b == null || it.Kind == "Checkbox") continue;
+                buttons++;
+                try { if (b.Enabled) return false; } catch { return false; }
+            }
+            return buttons > 0;
+        }
+
+        private bool mSpentSaid;
+        private List<Item> mSpentItems;
+
+        /// <summary>
+        /// The dialog (by handle) the player last pressed something in. By
+        /// handle, because pressing forces a re-read of the same dialog.
+        /// </summary>
+        private uint mActivatedModal;
+        private Button mActivatedButton;
+        private bool mActivatedHadDialog;
+
+        /// <summary>
+        /// The dialog the player just answered is still drawn, but its
+        /// ModalDialog has ended: its handlers are gone from the game's event
+        /// registry (EndDialog disposed it). The login prompt lingers like this
+        /// for ~15 s while a town starts loading, and reading it then sounded
+        /// like the game had hung.
+        /// </summary>
+        private bool AnsweredDialogLingering(WindowBase surface)
+        {
+            if (!mActivatedHadDialog || mActivatedModal == 0u) return false;
+            if (HandleOf(surface) != mActivatedModal) return false;
+            return DialogFor(surface) == null;
+        }
+
+        // A dialog selection that matches no control (see SyncDialogSelection).
+        private const uint kNoControl = 0xFFFFFF00u;
+
+        /// <summary>
+        /// The ModalDialog object behind a dialog window: the owner of the
+        /// TriggerDown handler the dialog registered on itself. There is no
+        /// public way from a window back to its dialog, but UIManager keeps
+        /// every handler in mEventRegistry by window handle.
+        /// </summary>
+        private static ModalDialog DialogFor(WindowBase window)
+        {
+            try
+            {
+                uint handle = HandleOf(window);
+                if (handle == 0) return null;
+                FieldInfo reg = typeof(UIManager).GetField("mEventRegistry",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                System.Collections.IDictionary registry = reg == null ? null
+                    : reg.GetValue(null) as System.Collections.IDictionary;
+                if (registry == null || !registry.Contains(handle)) return null;
+                object data = registry[handle];
+                object byType = Member(data, "EventTypesAndCallbacks");
+                System.Collections.IDictionary types = byType as System.Collections.IDictionary;
+                if (types == null || !types.Contains(kTriggerDownEvent)) return null;
+                object glue = types[kTriggerDownEvent];
+                System.Collections.IList handlers = Member(glue, "mEventHandlers") as System.Collections.IList;
+                if (handlers == null) return null;
+                foreach (object h in handlers)
+                {
+                    Delegate d = h as Delegate;
+                    ModalDialog owner = d == null ? null : d.Target as ModalDialog;
+                    if (owner != null) return owner;
+                }
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("dialog lookup failed: " + ex.Message);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Run the C# handlers registered on a button's Click, exactly as the
+        /// game's own event dispatch would, with a proper UIButtonClickEventArgs
+        /// carrying the button's id. False if the button has none registered,
+        /// so the caller can fall back to a native click.
+        /// </summary>
+        private static bool InvokeClickHandlers(Button button)
+        {
+            try
+            {
+                uint handle = HandleOf(button);
+                if (handle == 0) return false;
+                FieldInfo reg = typeof(UIManager).GetField("mEventRegistry",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                System.Collections.IDictionary registry = reg == null ? null
+                    : reg.GetValue(null) as System.Collections.IDictionary;
+                if (registry == null || !registry.Contains(handle)) return false;
+                System.Collections.IDictionary types =
+                    Member(registry[handle], "EventTypesAndCallbacks") as System.Collections.IDictionary;
+                if (types == null || !types.Contains(kButtonClickEvent)) return false;
+                object glue = types[kButtonClickEvent];
+                MethodInfo invoke = glue.GetType().GetMethod("Invoke",
+                    BindingFlags.Public | BindingFlags.Instance, null,
+                    new Type[] { typeof(WindowBase), typeof(UIEventArgs) }, null);
+                if (invoke == null) return false;
+                UIEventArgs args = UIButtonClickEventArgs.Create();
+                FieldInfo arg1 = typeof(UIEventArgs).GetField("mArg1",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                // unchecked: ids above 2^31 (most of the game's) wrap, as the
+                // game's own (uint)mArg1 read expects.
+                if (arg1 != null) arg1.SetValue(args, unchecked((int)button.ID));
+                invoke.Invoke(glue, new object[] { button, args });
+                Bootstrap.Log("ran click handlers on " + button.ID);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("click handlers failed: " + (ex.InnerException ?? ex).Message);
+                return false;
+            }
+        }
+
+        private static object Member(object target, string name)
+        {
+            if (target == null) return null;
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            for (Type t = target.GetType(); t != null; t = t.BaseType)
+            {
+                FieldInfo f = t.GetField(name, all);
+                if (f != null) return f.GetValue(target);
+                PropertyInfo p = t.GetProperty(name, all);
+                if (p != null) return p.GetValue(target, null);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Keep the dialog's own selection on whatever the mod's cursor is on.
+        ///
+        /// Enter reaches the game as well as the mod, and in a ModalDialog
+        /// Enter means "activate the SELECTED control" - which is OK unless
+        /// something moved it. So with the cursor on the "Don't Show this
+        /// Message Again" box, Enter ticked the box for the mod and, for the
+        /// game, pressed "Return to Menu and Log In", abandoning the load. With
+        /// the selection following the cursor, the game's Enter lands on the
+        /// same control; on text it lands on nothing (uint.MaxValue).
+        /// </summary>
+        private void SyncDialogSelection(Item item)
+        {
+            try
+            {
+                ModalDialog dialog = DialogFor(mMenu);
+                if (dialog == null) return;
+                // NOT uint.MaxValue: that is ModalDialog's "no cancel id", so
+                // OnTriggerControl(MaxValue) matched mCancelID and Enter on
+                // "Randomize Traits" CANCELLED the Create-a-Sim name dialog,
+                // reverting the name and traits. An id no control uses lands
+                // on nothing.
+                //
+                // And on buttons too, not the button's own id: the mod's
+                // Enter already clicks the button, so the game's Enter acting
+                // on it as well would end the dialog twice. The game's Enter is
+                // simply parked; the mod does the pressing.
+                uint id = kNoControl;
+                if (id == dialog.OkayID || id == dialog.CancelID) id = kNoControl - 1;
+                SetDialogSelection(dialog, id);
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("dialog selection sync failed: " + ex.Message);
+            }
+        }
+
+        private static void SetDialogSelection(ModalDialog dialog, uint id)
+        {
+            FieldInfo f = typeof(ModalDialog).GetField("mSelectedID",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            if (f != null) f.SetValue(dialog, id);
+        }
+
+        /// <summary>
+        /// Before the mod sends the dialog an OK trigger of its own, give the
+        /// selection back to OK - parked on no control, the trigger would do
+        /// nothing.
+        /// </summary>
+        private void RestoreDialogSelection()
+        {
+            try
+            {
+                ModalDialog dialog = DialogFor(mMenu);
+                if (dialog == null) return;
+                uint now = dialog.SelectedID;
+                if (now == kNoControl || now == kNoControl - 1) SetDialogSelection(dialog, dialog.OkayID);
+            }
+            catch (Exception ex)
+            {
+                Bootstrap.Log("dialog selection restore failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>A window's native handle, for providers comparing windows.</summary>
+        public static uint Handle(WindowBase win)
+        {
+            return HandleOf(win);
+        }
+
+        // "Don't Show this Message Again", in whatever language the game is in.
+        private static string sDoNotShow;
+
+        private static string DoNotShowText()
+        {
+            // Not cached when the lookup fails or comes back empty: at startup
+            // the localisation model may not be ready yet.
+            if (string.IsNullOrEmpty(sDoNotShow))
+            {
+                try
+                {
+                    sDoNotShow = Squash(Words.Clean(Responder.Instance.LocalizationModel.LocalizeString(
+                        "Ui/Caption/Global:DoNotShowDialogAgain")));
+                }
+                catch
+                {
+                    sDoNotShow = null;
+                }
+            }
+            return sDoNotShow ?? "";
+        }
+
+        /// <summary>
+        /// The "Don't Show this Message Again" checkbox some dialogs carry. It
+        /// is a CHECKBOX: clicking it as if it were a button ended the login
+        /// prompt as "Return to Menu" and silently cancelled loading the game.
+        /// </summary>
+        private static bool IsDoNotShowAgain(Item item)
+        {
+            if (item == null || !(item.Target is Button) || string.IsNullOrEmpty(item.Text)) return false;
+            // Compared without whitespace: the label and the localised string
+            // are cleaned by different routines.
+            string text = DoNotShowText();
+            return text.Length > 0 && Squash(item.Text) == text;
+        }
+
         private static uint HandleOf(WindowBase win)
         {
             if (win == null) return 0u;

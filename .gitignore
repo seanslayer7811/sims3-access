@@ -2,6 +2,9 @@
 # tools/extract_assemblies.py. EA's code: never commit these.
 tools/asm/
 
+# Decompiled game code (ilspycmd output), for reading only. Also EA's code.
+tools/decomp/
+
 # S3PE, downloaded separately for the packaging step.
 tools/s3pe/
 

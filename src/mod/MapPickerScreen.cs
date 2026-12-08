@@ -15,7 +15,11 @@ namespace Sims3Access
 {
     public class MapPickerScreen : IScreen
     {
-        public string Name { get { return "Choose a place"; } }
+        // What the picker is for, worked out from its choices: the houseboat's
+        // Change Port lists harbour ports, which read as just "Choose a place".
+        private static string sName = "Choose a place";
+
+        public string Name { get { return sName; } }
 
         public bool Applies()
         {
@@ -54,8 +58,14 @@ namespace Sims3Access
                 if (string.IsNullOrEmpty(name)) name = address;
                 if (string.IsNullOrEmpty(name)) name = "Unnamed place";
 
+                // "Pretty Port, Pretty Port, Isla Paradiso": the address often
+                // starts with the name already - say it once.
                 string text = name;
-                if (!string.IsNullOrEmpty(address) && address != name) text += ", " + address;
+                if (!string.IsNullOrEmpty(address) && address != name)
+                {
+                    if (address.StartsWith(name, StringComparison.OrdinalIgnoreCase)) text = address;
+                    else text += ", " + address;
+                }
                 if (cost > 0) text += ", " + Words.Money(cost);
                 try
                 {
@@ -73,7 +83,12 @@ namespace Sims3Access
                 item.Text = text;
                 items.Add(item);
             }
-            Bootstrap.Log("map picker: " + items.Count + " places");
+            int ports = 0;
+            foreach (Item it in items) if (it.Text.IndexOf("Port", StringComparison.Ordinal) >= 0) ports++;
+            sName = items.Count > 0 && ports * 2 > items.Count
+                ? "Choose a port for your houseboat. Cancel, among the actions at the end, keeps it where it is"
+                : "Choose a place";
+            Bootstrap.Log("map picker: " + items.Count + " places" + (ports * 2 > items.Count ? " (ports)" : ""));
             return items;
         }
 
@@ -94,7 +109,7 @@ namespace Sims3Access
                 }
                 select.Invoke(dialog, new object[] { item.MapPick });
                 Bootstrap.Log("map picker chose: " + item.Text);
-                Bootstrap.Say(item.Text + ", chosen. Confirm is in the actions.");
+                Bootstrap.Say(item.Text + ", chosen. Enter on Confirm, next, goes there.");
             }
             catch (Exception ex)
             {

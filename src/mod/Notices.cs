@@ -37,7 +37,7 @@ namespace Sims3Access
                 sLastSpoken = words;
 
                 sRecent.Insert(0, words);
-                if (sRecent.Count > 8) sRecent.RemoveAt(sRecent.Count - 1);
+                if (sRecent.Count > 30) sRecent.RemoveAt(sRecent.Count - 1);
                 Bootstrap.Log("notice: " + words);
                 Bootstrap.Say(words);
             }
@@ -57,6 +57,12 @@ namespace Sims3Access
             List<string> said = new List<string>();
             for (int i = 0; i < sRecent.Count && i < 5; i++) said.Add(sRecent[i]);
             return "Recent notices. " + string.Join(". ", said.ToArray()) + ".";
+        }
+
+        /// <summary>The last 30, newest first, for the accessibility menu's list.</summary>
+        public static List<string> All()
+        {
+            return new List<string>(sRecent);
         }
 
         private static bool Contains(List<object> list, object item)

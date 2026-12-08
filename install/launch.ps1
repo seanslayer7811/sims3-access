@@ -44,6 +44,14 @@ function Find-Sims3 {
 }
 $game = Find-Sims3
 
+# ------------------------------------------- let a closing game finish first
+# A game that was just quit can take a while to exit fully. Starting a second
+# one while the first still holds its files is a likely cause of the start-up
+# stalls seen right after quitting, so wait (up to a minute) for it to go.
+for ($i = 0; $i -lt 60 -and (Get-Process TS3W -ErrorAction SilentlyContinue); $i++) {
+    Start-Sleep -Seconds 1
+}
+
 # ------------------------------------------------ clear out a stale companion
 # If the game was killed from Task Manager, the cleanup at the bottom never ran
 # and the old companion is still alive - two of them would speak every line.
@@ -63,6 +71,26 @@ try {
             if ($d.Attributes -band [IO.FileAttributes]::ReadOnly) {
                 $d.Attributes = $d.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
             }
+        }
+    }
+} catch { }
+
+# --------------------------------------------- set the game's caches aside
+# The game rebuilds these five files at start-up. Left to grow (one reached
+# 397 MB) they are the classic cause of the game stalling on its start-up
+# screen: start-ups stalled repeatedly, clearing them fixed it, and the stall
+# came back as they grew again. So they are moved aside before every start -
+# into one folder, replacing the previous set, so the last set can always be
+# put back and nothing accumulates. Saves, mods and settings are untouched.
+try {
+    $userDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Electronic Arts\The Sims 3'
+    $aside = Join-Path $here 'LastCache'
+    New-Item -ItemType Directory -Force -Path $aside | Out-Null
+    foreach ($name in 'CASPartCache.package', 'compositorCache.package', 'scriptCache.package',
+                      'simCompositorCache.package', 'socialCache.package') {
+        $file = Join-Path $userDir $name
+        if (Test-Path -LiteralPath $file) {
+            Move-Item -LiteralPath $file -Destination (Join-Path $aside $name) -Force
         }
     }
 } catch { }

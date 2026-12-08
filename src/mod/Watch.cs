@@ -22,6 +22,31 @@ namespace Sims3Access
         private static InteractionInstance sLast;
         private static string sLastSaid;
 
+        private static DateTime sNoSimSince = DateTime.MaxValue;
+        private static DateTime sLastSelectTry = DateTime.MinValue;
+        private static int sSelectTries;
+
+        /// <summary>
+        /// Nobody selected (a new household just moved in): select our Sim, as
+        /// clicking their portrait does - a few tries, ten seconds apart, so a
+        /// game that is not ready yet is not pestered every frame.
+        /// </summary>
+        private static void SelectIfNobodyIs(Sim sim)
+        {
+            Sim selected = null;
+            try { selected = Sims3.Gameplay.Core.PlumbBob.SelectedActor; } catch { }
+            if (selected != null) { sSelectTries = 0; return; }
+            if (sSelectTries >= 3 || (DateTime.Now - sLastSelectTry).TotalSeconds < 10) return;
+            bool live = false;
+            try { live = Sims3.Gameplay.GameStates.IsLiveState; } catch { }
+            if (!live) return;
+            sLastSelectTry = DateTime.Now;
+            sSelectTries++;
+            bool ok = false;
+            try { ok = Sims3.Gameplay.Core.PlumbBob.SelectActor(sim); } catch (Exception ex) { Bootstrap.Log("auto select failed: " + ex.Message); }
+            Bootstrap.Log("nobody selected; selecting " + Words.Clean(sim.Name) + " -> " + ok);
+        }
+
         private static bool sFollowing;
         private static Sim sFollowed;
         private static bool sFollowWarned;
@@ -33,10 +58,20 @@ namespace Sims3Access
             // the game telling you what just happened.
             try { Notices.Tick(); }
             catch (Exception ex) { Bootstrap.Log("notices failed: " + ex.Message); }
+            try { Alerts.Tick(); }
+            catch (Exception ex) { Bootstrap.Log("alerts failed: " + ex.Message); }
 
             Sim sim = null;
             try { sim = Who.Active(); } catch { }
-            if (sim == null) return;
+            if (sim == null)
+            {
+                // Live mode for a while and still nobody: say so, and log why.
+                if (sNoSimSince == DateTime.MaxValue) sNoSimSince = DateTime.Now;
+                else if ((DateTime.Now - sNoSimSince).TotalSeconds > 15) { try { Who.DiagnoseMissing(); } catch { } }
+                return;
+            }
+            sNoSimSince = DateTime.MaxValue;
+            SelectIfNobodyIs(sim);
 
             AnnounceAction(sim);
             AnnounceSpeed();
@@ -63,7 +98,7 @@ namespace Sims3Access
             if (!sSpeedKnown) { sSpeedKnown = true; sSpeed = now; return; }
             if (now == sSpeed) return;
             sSpeed = now;
-            Bootstrap.Say(SpeedWords(now));
+            if (Alerts.Speed) Bootstrap.Say(SpeedWords(now));
         }
 
         private static string SpeedWords(Gameflow.GameSpeed speed)
@@ -87,26 +122,55 @@ namespace Sims3Access
         /// a continuation of the same thing, and hearing "Sit" again every few
         /// seconds is noise, not news.
         /// </summary>
+        private static Sim sLastSim;
+        private static DateTime sIdleSince = DateTime.MaxValue;
+        private static bool sIdleSaid;
+
         private static void AnnounceAction(Sim sim)
         {
+            // Only the Sim you control. Switching Sims starts afresh, so the
+            // new Sim's current action is said.
+            if (!ReferenceEquals(sim, sLastSim))
+            {
+                sLastSim = sim;
+                sLast = null;
+                sLastSaid = null;
+                sIdleSaid = true;      // do not call a Sim idle just for being switched to
+            }
             InteractionInstance now = null;
             try { now = sim.CurrentInteraction; } catch { }
-            if (now == sLast) return;
-            sLast = now;
 
             if (now == null)
             {
-                // Idle. Nothing is said, but the next action is news even if it
-                // is the same kind as the last one.
-                sLastSaid = null;
+                if (sLast != null) { sLast = null; sIdleSince = DateTime.Now; sIdleSaid = false; }
+                // Idle for a few seconds with nothing waiting: say so once, as
+                // the empty queue in the corner shows a sighted player.
+                int queued = 0;
+                try { queued = sim.InteractionQueue.Count; } catch { }
+                if (!sIdleSaid && queued == 0 && (DateTime.Now - sIdleSince).TotalSeconds > 3)
+                {
+                    sIdleSaid = true;
+                    sLastSaid = null;      // the next action is news even if the same kind
+                    if (Alerts.Doing) Bootstrap.Say(Words.Clean(sim.FirstName) + " is free, with nothing to do.");
+                }
                 return;
             }
+            if (now == sLast) return;
+            sLast = now;
+            sIdleSaid = true;
 
             string said = Describe(now, sim);
             if (string.IsNullOrEmpty(said) || said == sLastSaid) return;
             sLastSaid = said;
             Bootstrap.Log("sim is now: " + said);
-            Bootstrap.Say(said);
+            if (Alerts.Doing) Bootstrap.Say(said);
+        }
+
+        /// <summary>The game's placeholder for an untranslated name ("Career Data Not Loaded").</summary>
+        private static bool Placeholder(string name)
+        {
+            return string.IsNullOrEmpty(name) || name.IndexOf("Not Loaded", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.StartsWith("*") || name.StartsWith("Gameplay/");
         }
 
         /// <summary>
@@ -118,7 +182,9 @@ namespace Sims3Access
         {
             string name = null;
             try { name = Words.Clean(inst.GetInteractionNameForUI()); } catch { }
-            if (string.IsNullOrEmpty(name))
+            // "Idle" is the game's name for standing about: not news.
+            if (name == "Idle") return null;
+            if (Placeholder(name))
             {
                 try
                 {
@@ -130,7 +196,20 @@ namespace Sims3Access
                 {
                 }
             }
-            if (string.IsNullOrEmpty(name)) return null;
+            // Still a placeholder: at work, the job's own name says it.
+            if (Placeholder(name))
+            {
+                try
+                {
+                    string job = sim.CareerManager.Occupation == null ? null : Words.Clean(sim.CareerManager.Occupation.CareerName);
+                    name = Placeholder(job) ? "At work" : "At work, " + job;
+                }
+                catch
+                {
+                    name = null;
+                }
+            }
+            if (Placeholder(name)) return null;
 
             string target = null;
             try
